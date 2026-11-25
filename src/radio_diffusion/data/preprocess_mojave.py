@@ -28,7 +28,7 @@ import torch
 from astropy.io import fits
 from astropy.io.fits.verify import VerifyWarning
 from astropy.wcs import FITSFixedWarning
-from torchvision.transforms.functional import center_crop
+from torchvision.transforms.functional import crop
 from tqdm import tqdm
 
 from radio_diffusion.data.dataset_summary import (
@@ -113,7 +113,7 @@ def process_observation(
         # Match torchvision's center_crop rounding and zero padding.
         top = round(max(height - size, 0) / 2) - max(size - height, 0) // 2
         left = round(max(width - size, 0) / 2) - max(size - width, 0) // 2
-        cropped_image = center_crop(image, size).clone()
+        cropped_image = crop(image, top, left, size, size).clone()
         metadata["spatial_geometry"] = crop_spatial_geometry(image_hdul[0].header, left, top)
         metadata.update(cropped_image_metadata(cropped_image))
         # Additional full-image features can use image_hdul and uv_hdul here.
