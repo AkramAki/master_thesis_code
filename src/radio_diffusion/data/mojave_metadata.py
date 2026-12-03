@@ -5,6 +5,7 @@ Image metrics without that prefix describe the full image before cropping.
 The structural ``image_size`` field records the saved crop dimensions.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import numpy as np
@@ -12,6 +13,7 @@ import torch
 from astropy import units as u
 from astropy.io import fits
 from astropy.wcs import WCS
+from numpy.typing import ArrayLike
 from scipy.interpolate import CubicSpline
 from scipy.ndimage import map_coordinates
 
@@ -39,6 +41,7 @@ class RidgelineSettings:
 METADATA_SCHEMA = {
     "source_name": {"type": "string"},
     "image_size": {"type": "integer_pair", "unit": "pixels"},
+    "spatial_geometry": {"type": "object"},
     "noise_rms_jy_per_beam": {"type": "number", "unit": "Jy/beam"},
     "noise_method": {"type": "string"},
     "peak_brightness_jy_per_beam": {"type": "number", "unit": "Jy/beam"},
@@ -141,7 +144,7 @@ def get_noise_jy_per_beam(image_hdu: fits.PrimaryHDU, method: str) -> float:
 def _validate_orientation_settings(noise, settings: JetOrientationSettings) -> None:
     """Require finite orientation settings and a positive noise estimate."""
     if not np.isfinite(noise) or noise <= 0:
-        raise ValueError("Image noise must be finite and positive, in Jy/beam.")
+        raise ValueError("Image noise must be finite and positive.")
     if (
         not np.isfinite([settings.inner_mas, settings.outer_mas, settings.sigma_cut]).all()
         or not 0 <= settings.inner_mas < settings.outer_mas
@@ -214,6 +217,57 @@ def jet_orientation_deg(
     weights = flux[keep] / flux[keep].sum()
     east = np.sum(weights * np.sin(angles[keep]))
     north = np.sum(weights * np.cos(angles[keep]))
+    if np.hypot(east, north) <= 1e-12:
+        return float("nan")
+    return float(np.degrees(np.arctan2(east, north)) % 360)
+
+
+def image_jet_orientation_deg(
+    image: np.ndarray | torch.Tensor,
+    spatial_geometry: Mapping[str, ArrayLike | torch.Tensor],
+    noise_rms: float,
+    settings: JetOrientationSettings,
+) -> float:
+    """Measure brightness-weighted inner-jet PA north through east from pixels.
+
+    Pass the image's core reference pixel, pixel-to-mas matrix, and RMS in the
+    image's brightness units. Average directions within the configured annulus
+    above the RMS cutoff, weighted by brightness. Return NaN if undefined.
+    """
+    if isinstance(image, torch.Tensor):
+        image = image.detach().to(device="cpu", dtype=torch.float64).numpy()
+    if image.ndim == 3 and image.shape[0] == 1:
+        image = image[0]
+    if image.ndim != 2:
+        raise ValueError("Jet orientation requires an image shaped [H, W] or [1, H, W].")
+    noise_rms = float(noise_rms)
+    _validate_orientation_settings(noise_rms, settings)
+
+    reference = spatial_geometry["reference_pixel_xy"]
+    matrix = spatial_geometry["pixel_to_east_north_mas"]
+    if isinstance(reference, torch.Tensor):
+        reference = reference.tolist()
+    if isinstance(matrix, torch.Tensor):
+        matrix = matrix.tolist()
+    reference = np.asarray(reference, dtype=float)
+    matrix = np.asarray(matrix, dtype=float)
+    if (
+        reference.shape != (2,) or matrix.shape != (2, 2)
+        or not np.isfinite(reference).all() or not np.isfinite(matrix).all()
+        or np.linalg.det(matrix) == 0
+    ):
+        raise ValueError("Spatial geometry requires a finite reference pixel and invertible 2x2 matrix.")
+
+    rows, columns = np.nonzero(np.isfinite(image) & (image > settings.sigma_cut * noise_rms))
+    pixel_offsets = np.column_stack((columns, rows)) - reference
+    offsets = pixel_offsets @ matrix.T
+    radius_mas = np.linalg.norm(offsets, axis=1)
+    keep = (radius_mas > 0) & (radius_mas >= settings.inner_mas) & (radius_mas <= settings.outer_mas)
+    if not keep.any():
+        return float("nan")
+
+    directions = offsets[keep] / radius_mas[keep, None]
+    east, north = np.average(directions, axis=0, weights=image[rows[keep], columns[keep]])
     if np.hypot(east, north) <= 1e-12:
         return float("nan")
     return float(np.degrees(np.arctan2(east, north)) % 360)
@@ -404,6 +458,23 @@ def full_image_metadata(
         "jet_radial_extent_mas": ridge[-1]["radius_mas"] if ridge else float("nan"),
         "ridgeline_stop_reason": stopping_reason,
         "ridgeline_arc_clipped": any(point["arc_clipped"] for point in ridge),
+    }
+
+
+def crop_spatial_geometry(header: fits.Header, left: int, top: int) -> dict:
+    """Map zero-based crop (x, y) offsets to local east/north offsets in mas."""
+    x = (header["NAXIS1"] - 1) / 2
+    y = (header["NAXIS2"] - 1) / 2
+    wcs = WCS(header).celestial
+    centre = wcs.pixel_to_world(x, y)
+    neighbours = wcs.pixel_to_world([x + 1, x], [y, y + 1])
+    east, north = centre.spherical_offsets_to(neighbours)
+    matrix = np.stack([east.mas, north.mas])
+    if not np.isfinite(matrix).all() or np.linalg.det(matrix) == 0:
+        raise ValueError("Crop geometry requires a finite, invertible celestial pixel scale.")
+    return {
+        "reference_pixel_xy": [x - left, y - top],
+        "pixel_to_east_north_mas": matrix.tolist(),
     }
 
 
