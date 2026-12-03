@@ -1,99 +1,81 @@
 """Callbacks for reviewing generated samples during training."""
 
 import json
+from math import cos, isfinite, radians, sin
 from pathlib import Path
-from typing import Any
 
 import torch
 from lightning.pytorch import Callback, Trainer
 from lightning.pytorch import LightningModule
 from lightning.pytorch.loggers import MLFlowLogger
 from lightning.pytorch.utilities.rank_zero import rank_zero_warn
+from matplotlib.colors import AsinhNorm
+from matplotlib.figure import Figure
+from matplotlib.lines import Line2D
 
-from radio_diffusion.plotting import save_sample_grid
+from radio_diffusion.data.mojave_metadata import image_jet_orientation_deg
+from radio_diffusion.data.preprocess_mojave import PREPROCESSING_SETTINGS
+from radio_diffusion.load_config import SamplesSettings
+from radio_diffusion.utils import plotting
 
 
-_CONDITIONING_LABELS = {
-    "noise_rms_jy_per_beam": "Noise RMS (Jy/beam)",
-    "peak_brightness_jy_per_beam": "Peak (Jy/beam)",
-    "jet_pa_deg": "Jet PA (deg)",
-    "jet_radial_extent_mas": "Jet extent (mas)",
-    "ridgeline_arc_clipped": "Ridge arc clipped",
-    "cropped_image_pixel_maximum": "Crop maximum (Jy/beam)",
-    "cropped_image_pixel_minimum": "Crop minimum (Jy/beam)",
-    "cropped_image_pixel_mean": "Crop mean (Jy/beam)",
-    "cropped_image_pixel_std": "Crop std (Jy/beam)",
-}
+_CONDITIONING_COLOR = "#62d8ef"
+_ESTIMATE_COLOR = "#ffd07d"
 
 
 class SampleGridCallback(Callback):
-    """Save fixed-seed final grids and four-example denoising trajectories.
+    """Save fixed-seed plain and annotated grids and denoising trajectories.
 
     Conditioning is either explicit scalar/list values or seeded complete rows
     drawn once from the training split. Every artifact uses the same generated
-    batch. Final images use physical intensities; denoising snapshots retain
-    model coordinates. Local generators preserve the training RNG state.
+    batch. Final images use physical intensities and denoising snapshots use
+    model intensities. Local generators preserve the training RNG state.
     """
 
     def __init__(
         self,
         output_dir: str | Path,
-        shape: tuple[int, int, int, int],
-        every_n_epochs: int = 10,
-        seed: int = 42,
-        nrow: int = 4,
-        save_final_grid: bool = True,
-        save_denoising_grids: bool = True,
+        settings: SamplesSettings,
         conditioning_params: list[str] | None = None,
-        conditioning: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
-        if len(shape) != 4 or any(size < 1 for size in shape):
-            raise ValueError("shape must contain four positive dimensions [B, C, H, W].")
-        if every_n_epochs < 1:
-            raise ValueError("every_n_epochs must be positive.")
-        if nrow < 1:
-            raise ValueError("nrow must be positive.")
-        if not isinstance(save_final_grid, bool) or not isinstance(save_denoising_grids, bool):
-            raise ValueError("Sample grid switches must be true or false.")
-        if conditioning is not None and not isinstance(conditioning, dict):
-            raise ValueError("samples.conditioning must be a table.")
+        if settings.shape is None or settings.seed is None:
+            raise ValueError("Sample callback settings require a resolved shape and seed.")
 
         self.output_dir = Path(output_dir)
-        self.shape = shape
-        self.every_n_epochs = every_n_epochs
-        self.seed = seed
-        self.nrow = nrow
-        self.save_final_grid = save_final_grid
-        self.save_denoising_grids = save_denoising_grids
+        self.settings = settings
+        self.shape = tuple(settings.shape)
+        self.seed = settings.seed
         self.conditioning_params = tuple(conditioning_params or ())
-        settings = dict(conditioning or {})
-        self.conditioning_mode = settings.pop("mode", "manual")
-        if self.conditioning_mode not in ("manual", "auto"):
-            raise ValueError("samples.conditioning.mode must be 'manual' or 'auto'.")
-        self.conditioning_seed = settings.pop("seed", seed)
-        if isinstance(self.conditioning_seed, bool) or not isinstance(self.conditioning_seed, int):
-            raise ValueError("samples.conditioning.seed must be an integer.")
+        conditioning = settings.conditioning
+        self.conditioning_mode = conditioning.mode if conditioning is not None else "manual"
+        self.conditioning_seed = (
+            conditioning.seed if conditioning is not None and conditioning.seed is not None
+            else self.seed
+        )
+        self.conditioning_values = dict(conditioning.values) if conditioning is not None else {}
         if not self.conditioning_params:
-            if conditioning:
+            if conditioning is not None:
                 rank_zero_warn(
                     "Omitting samples.conditioning because no model conditioning fields are active.",
                     stacklevel=1,
                 )
             self.conditioning_mode = "unconditional"
-            settings = {}
-        elif self.conditioning_mode == "auto" and settings:
-            raise ValueError("Automatic sample conditioning does not accept manual field values.")
-        elif self.conditioning_mode == "manual" and (
-            self.save_final_grid or self.save_denoising_grids
-        ):
-            if set(settings) != set(self.conditioning_params):
+            self.conditioning_values = {}
+        elif self.conditioning_mode == "manual" and self.saves_grids:
+            if set(self.conditioning_values) != set(self.conditioning_params):
                 raise ValueError(
                     "Manual samples.conditioning must supply exactly these fields: "
                     + ", ".join(self.conditioning_params)
                 )
-        self.conditioning_values = settings
         self._conditioning_batch: dict | None = None
+
+    @property
+    def saves_grids(self) -> bool:
+        settings = self.settings
+        return settings.enabled and (
+            settings.save_final_grid or settings.save_denoising_grids or settings.save_overlay_grid
+        )
 
     def _prepare_conditioning(self, trainer: Trainer) -> None:
         if self._conditioning_batch is not None:
@@ -135,7 +117,7 @@ class SampleGridCallback(Callback):
 
     def on_fit_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
         del pl_module
-        if trainer.is_global_zero and (self.save_final_grid or self.save_denoising_grids):
+        if trainer.is_global_zero and self.saves_grids:
             self._prepare_conditioning(trainer)
 
     def _sample_records(self) -> list[dict]:
@@ -155,19 +137,41 @@ class SampleGridCallback(Callback):
             for index in range(self.shape[0])
         ]
 
-    @staticmethod
-    def _sample_labels(records: list[dict]) -> list[str]:
-        labels = []
-        for record in records:
-            lines = [record["sample_id"]]
-            for field, value in record["conditioning"].items():
-                name = _CONDITIONING_LABELS.get(field, field)
-                formatted = str(value) if isinstance(value, bool) else f"{value:.4g}"
-                if not record["validity"][field]:
-                    formatted = f"missing → {formatted}"
-                lines.append(f"{name}: {formatted}")
-            labels.append("\n".join(lines))
-        return labels
+    def _measure_sample_overlays(self, samples: torch.Tensor, records: list[dict]) -> None:
+        """Measure generated jet angles on the conditioning observations' grids."""
+        reference_metadata = {}
+        for sample, record in zip(samples, records, strict=True):
+            source = record["source_observation"]
+            if source and source not in reference_metadata:
+                saved = torch.load(source, map_location="cpu", weights_only=True)
+                reference_metadata[source] = (
+                    saved["metadata"] if tuple(saved["image"].shape[-2:]) == tuple(sample.shape[-2:]) else {}
+                )
+            reference = reference_metadata.get(source, {})
+            geometry = reference.get("spatial_geometry")
+            if geometry is not None:
+                coordinates = plotting.mojave_coordinates(geometry)
+                geometry = {
+                    "reference_pixel_xy": coordinates.reference_pixel_xy,
+                    "pixel_to_east_north_mas": coordinates.pixel_to_units,
+                }
+
+            rms = reference.get("noise_rms_jy_per_beam")
+            rms = float(rms) if rms is not None and isfinite(rms) and rms > 0 else None
+
+            pa = None
+            if geometry is not None and rms is not None:
+                estimate = image_jet_orientation_deg(
+                    sample, geometry, rms, PREPROCESSING_SETTINGS.jet_orientation,
+                )
+                if isfinite(estimate):
+                    pa = estimate
+            record["overlay"] = {
+                "spatial_geometry": geometry,
+                "geometry_source": "reference_observation" if geometry is not None else None,
+                "noise_rms_jy_per_beam": rms,
+                "image_jet_pa_deg": pa,
+            }
 
     def on_validation_epoch_end(
         self,
@@ -175,11 +179,12 @@ class SampleGridCallback(Callback):
         pl_module: LightningModule,
     ) -> None:
         epoch_number = trainer.current_epoch + 1
+        settings = self.settings
         if (
             trainer.sanity_checking
-            or epoch_number % self.every_n_epochs != 0
+            or epoch_number % settings.every_n_epochs != 0
             or not trainer.is_global_zero
-            or not (self.save_final_grid or self.save_denoising_grids)
+            or not self.saves_grids
         ):
             return
 
@@ -189,6 +194,10 @@ class SampleGridCallback(Callback):
             samples, snapshots, stage_steps, use_masks = self._generate_samples(trainer, pl_module)
             operation = "restoring physical intensities"
             samples, normalization = self._restore_sample_scale(trainer, samples)
+            records = self._sample_records()
+            if settings.save_overlay_grid:
+                operation = "measuring sample overlays"
+                self._measure_sample_overlays(samples, records)
         except (ValueError, RuntimeError) as error:
             raise ValueError(
                 f"During sampling at epoch {epoch_number}, training step {trainer.global_step}: "
@@ -196,26 +205,26 @@ class SampleGridCallback(Callback):
             ) from error
         filename = f"epoch={epoch_number:04d}-step={trainer.global_step:08d}"
         torch.save(samples, self.output_dir / f"{filename}.pt")
-        records = self._sample_records()
-        manifest_path = self._write_sample_manifest(
-            trainer, pl_module, filename, records, stage_steps, use_masks, normalization,
-        )
-        grid_paths = [manifest_path] + self._save_sample_grids(
+        grid_paths = self._save_sample_grids(
             samples, snapshots, records, filename, epoch_number,
             stage_steps, pl_module.diffusion.num_steps, use_masks,
         )
+        manifest_path = self._write_sample_manifest(
+            trainer, pl_module, filename, records, stage_steps, use_masks, normalization, grid_paths,
+        )
         print(
             f"Saved {self.shape[0]} samples for epoch {epoch_number}: {self.output_dir}\n"
-            f"Final grid: {self.save_final_grid}; denoising grids: {self.save_denoising_grids}",
+            f"Final grid: {settings.save_final_grid}, overlay grid: {settings.save_overlay_grid}, "
+            f"denoising grids: {settings.save_denoising_grids}",
             flush=True,
         )
-        self._log_artifacts(trainer, grid_paths)
+        self._log_artifacts(trainer, [manifest_path, *grid_paths])
 
     def _generate_samples(self, trainer: Trainer, pl_module: LightningModule):
         """Generate samples and retain denoising snapshots in model coordinates."""
         device = pl_module.device
         total_steps = pl_module.diffusion.num_steps
-        stage_steps = [round(total_steps * index / 3) for index in range(4)]
+        stage_steps = sorted({round(total_steps * index / 3) for index in range(4)})
         snapshots = {}
         self._prepare_conditioning(trainer)
         batch = self._conditioning_batch
@@ -232,7 +241,7 @@ class SampleGridCallback(Callback):
             metadata=batch["metadata"] or None,
             metadata_mask=(batch["metadata_mask"] if use_masks else None),
             generator=torch.Generator(device=device).manual_seed(self.seed),
-            on_step=capture_snapshot if self.save_denoising_grids else None,
+            on_step=capture_snapshot if self.settings.save_denoising_grids else None,
         )
 
         return samples.detach().cpu(), snapshots, stage_steps, use_masks
@@ -246,7 +255,7 @@ class SampleGridCallback(Callback):
         return normalizer.inverse(samples, metadata), trainer.datamodule.state_dict()["normalization"]
 
     def _write_sample_manifest(
-        self, trainer, pl_module, filename, records, stage_steps, use_masks, normalization,
+        self, trainer, pl_module, filename, records, stage_steps, use_masks, normalization, grid_paths,
     ) -> Path:
         """Record the actual inverse mapping alongside physical final samples."""
         manifest_path = self.output_dir / f"{filename}.json"
@@ -258,12 +267,14 @@ class SampleGridCallback(Callback):
             "conditioning_seed": self.conditioning_seed,
             "use_validity_masks": use_masks,
             "total_diffusion_steps": pl_module.diffusion.num_steps,
-            "denoising_completed_steps": stage_steps if self.save_denoising_grids else [],
+            "denoising_completed_steps": stage_steps if self.settings.save_denoising_grids else [],
             "eligible_observations": self._conditioning_batch.get("eligible_observations"),
             "with_replacement": self._conditioning_batch.get("with_replacement", False),
             "normalization": normalization,
             "sample_coordinate_space": "physical",
             "denoising_coordinate_space": "model",
+            "sample_tensor": f"{filename}.pt",
+            "figures": [path.relative_to(self.output_dir).as_posix() for path in grid_paths],
             "samples": records,
         }
         manifest_path.write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n")
@@ -273,31 +284,114 @@ class SampleGridCallback(Callback):
         self, samples, snapshots, records, filename, epoch_number,
         stage_steps, total_steps, use_masks,
     ) -> list[Path]:
-        """Plot physical final samples and the model-space denoising trajectory."""
-        sample_labels = self._sample_labels(records)
+        """Render the selected views of one generated batch."""
+        settings = self.settings
         conditioning_title = (
             "Unconditional" if not self.conditioning_params
             else f"Conditioning: {self.conditioning_mode}; validity masks: "
             + ("on" if use_masks else "off")
         )
         grid_paths = []
-        if self.save_final_grid:
-            final_path = self.output_dir / f"{filename}.png"
-            save_sample_grid(
-                samples, final_path, nrow=self.nrow,
-                title=f"Epoch {epoch_number} — final samples\n{conditioning_title}",
-                sample_labels=sample_labels,
+        for annotated, enabled in ((False, settings.save_final_grid), (True, settings.save_overlay_grid)):
+            if not enabled:
+                continue
+            view = "sample overlays" if annotated else "final samples"
+            suffix = "-overlays" if annotated else ""
+            figure, axes = plotting.plot_grid(
+                samples, nrow=settings.nrow, title=f"Epoch {epoch_number} — {view}\n{conditioning_title}",
+                sample_labels=[record["sample_id"] for record in records],
+                colorbar_label="Brightness (Jy/beam)",
             )
-            grid_paths.append(final_path)
-        if self.save_denoising_grids:
+            for ax, record in zip(axes.flat, records):
+                if annotated:
+                    self._draw_sample_overlays(ax, record)
+                else:
+                    self._apply_sample_geometry(ax, record)
+            if annotated:
+                plotting.overlay_legend(
+                    figure,
+                    [
+                        plotting.OverlayGlyph.from_shape("arrow", color="#42536a"),
+                        plotting.OverlayGlyph.from_shape("arc", color="#42536a", fade=True),
+                        Line2D([], [], color=_CONDITIONING_COLOR, linestyle="dashed", linewidth=2),
+                        Line2D([], [], color=_ESTIMATE_COLOR, linewidth=2),
+                    ],
+                    ["Jet PA", "Radial extent", "Conditioning", "Image estimate"],
+                    loc="outside lower center", ncols=4, frameon=False,
+                )
+            path = self.output_dir / f"{filename}{suffix}.png"
+            self._save_figure(figure, path)
+            grid_paths.append(path)
+        if settings.save_denoising_grids:
             grid_paths.extend(self._save_denoising_grids(
-                snapshots, filename, sample_labels, epoch_number,
+                snapshots, filename, records, epoch_number,
                 conditioning_title, stage_steps, total_steps,
             ))
         return grid_paths
 
+    @staticmethod
+    def _apply_sample_geometry(ax, record: dict) -> None:
+        geometry = record.get("overlay", {}).get("spatial_geometry")
+        if geometry is not None:
+            plotting.mojave_coordinates(geometry).apply(ax)
+
+    @staticmethod
+    def _draw_sample_overlays(ax, record: dict) -> None:
+        """Draw available jet marks and show missing measurements in the panel key."""
+        results = record["overlay"]
+        geometry = results["spatial_geometry"]
+        overlays = plotting.ImageOverlay(plotting.mojave_coordinates(geometry)) if geometry is not None else None
+        conditioning = record["conditioning"]
+        validity = record["validity"]
+        condition_pa = conditioning.get("jet_pa_deg") if validity.get("jet_pa_deg") else None
+        extent = conditioning.get("jet_radial_extent_mas") if validity.get("jet_radial_extent_mas") else None
+        if extent is not None and extent <= 0:
+            extent = None
+        estimated_pa = results["image_jet_pa_deg"]
+
+        handles, labels = [], []
+        for pa, color, linestyle in (
+            (condition_pa, _CONDITIONING_COLOR, "dashed"),
+            (estimated_pa, _ESTIMATE_COLOR, "solid"),
+        ):
+            if pa is not None and overlays is not None:
+                angle = radians(pa)
+                arrow = overlays.arrow(
+                    (0, 0), (1.45 * sin(angle), 1.45 * cos(angle)),
+                    color=color, linestyle=linestyle,
+                )
+                overlays.append(arrow)
+                glyph = arrow.glyph
+            else:
+                glyph = plotting.OverlayGlyph.from_shape("arrow", color=color, linestyle=linestyle)
+            handles.append(glyph)
+            labels.append(f"{pa:.0f}°" if pa is not None else "—")
+
+        if condition_pa is not None and extent is not None and overlays is not None:
+            arc = overlays.arc(
+                (0, 0), extent, angle_deg=90 - condition_pa, delta_angle_deg=20,
+                color=_CONDITIONING_COLOR, fade=True,
+            )
+            overlays.append(arc)
+            extent_glyph = arc.glyph
+        else:
+            extent_glyph = plotting.OverlayGlyph.from_shape("arc", color=_CONDITIONING_COLOR, fade=True)
+        handles.append(extent_glyph)
+        labels.append(f"{extent:.2f} mas" if extent is not None else "—")
+        if overlays is not None:
+            overlays.overlay(ax)
+
+        direction = estimated_pa if estimated_pa is not None else condition_pa
+        key_location = "upper right" if direction is not None and cos(radians(direction)) < 0 else "lower right"
+        plotting.overlay_legend(
+            ax, handles, labels, loc=key_location, ncols=2, fontsize=8,
+            labelcolor="white", facecolor="#172031", edgecolor="#99a5b6",
+            framealpha=0.92, handlelength=1.6, handletextpad=0.3,
+            columnspacing=0.75, labelspacing=0.25,
+        )
+
     def _save_denoising_grids(
-        self, snapshots, filename, sample_labels, epoch_number,
+        self, snapshots, filename, records, epoch_number,
         conditioning_title, stage_steps, total_steps,
     ) -> list[Path]:
         """Save four-sample groups without inverse-transforming noisy states."""
@@ -314,16 +408,33 @@ class SampleGridCallback(Callback):
             stop = min(start + 4, self.shape[0])
             trajectory = torch.stack([snapshots[step][start:stop] for step in stage_steps], dim=1)
             path = progress_dir / f"samples={start + 1:02d}-{stop:02d}.png"
-            save_sample_grid(
-                trajectory.flatten(0, 1), path, nrow=4,
+            figure, axes = plotting.plot_grid(
+                trajectory.flatten(0, 1), nrow=len(stage_steps),
                 title=(
                     f"Epoch {epoch_number} — samples {start + 1}–{stop} denoising\n"
                     f"{conditioning_title}"
                 ),
-                row_labels=sample_labels[start:stop], column_labels=column_labels,
+                row_labels=[record["sample_id"] for record in records[start:stop]],
+                column_labels=column_labels,
+                cmap="gray", norm=AsinhNorm(linear_width=0.3), colorbar_label="Model intensity",
             )
+            for row, record in zip(axes, records[start:stop]):
+                for ax in row:
+                    row_label = ax.get_ylabel()
+                    self._apply_sample_geometry(ax, record)
+                    if row_label:
+                        ax.set_ylabel(row_label, rotation=0, ha="right", va="center", labelpad=12, fontsize=8)
+            self._save_figure(figure, path)
             grid_paths.append(path)
         return grid_paths
+
+    @staticmethod
+    def _save_figure(figure: Figure, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            figure.savefig(path, dpi=120)
+        finally:
+            figure.clear()
 
     def _log_artifacts(self, trainer: Trainer, grid_paths: list[Path]) -> None:
         """Upload the same locally saved artifacts when MLflow logging is active."""

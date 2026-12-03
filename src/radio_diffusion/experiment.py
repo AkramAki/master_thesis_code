@@ -24,6 +24,7 @@ from torch.utils.data import DataLoader, Dataset
 
 from radio_diffusion.data.mojave import MojaveDataModule
 from radio_diffusion.diffusion.ddpm import GaussianDiffusion
+from radio_diffusion.load_config import SamplesSettings
 from radio_diffusion.models.conditioned_dit import ConditionedDiT
 from radio_diffusion.models.dit import DiT
 from radio_diffusion.models.unet import UNet
@@ -454,18 +455,16 @@ def build_trainer(
 
     sample_config = config.get("samples", {})
     if sample_config.get("enabled", True):
-        shape = get_sample_shape(config)
+        sample_settings = SamplesSettings(**{
+            **sample_config,
+            "shape": list(get_sample_shape(config)),
+            "seed": sample_config.get("seed", run_config["seed"]),
+        })
         callbacks.append(
             SampleGridCallback(
                 output_dir=run_dir / "samples",
-                shape=shape,
-                every_n_epochs=sample_config.get("every_n_epochs", 10),
-                seed=sample_config.get("seed", run_config["seed"]),
-                nrow=sample_config.get("nrow", 4),
-                save_final_grid=sample_config.get("save_final_grid", True),
-                save_denoising_grids=sample_config.get("save_denoising_grids", True),
+                settings=sample_settings,
                 conditioning_params=get_conditioning_params(config),
-                conditioning=sample_config.get("conditioning"),
             )
         )
 

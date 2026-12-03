@@ -475,9 +475,10 @@ class SamplesSettings:
     save_final_grid: bool = True
     save_denoising_grids: bool = True
     conditioning: SampleConditioningSettings | None = None
+    save_overlay_grid: bool = False
 
     def __post_init__(self) -> None:
-        for name in ("enabled", "save_final_grid", "save_denoising_grids"):
+        for name in ("enabled", "save_final_grid", "save_denoising_grids", "save_overlay_grid"):
             _check_type(getattr(self, name), bool, f"samples.{name}")
         for name in ("every_n_epochs", "nrow"):
             _check_int(getattr(self, name), f"samples.{name}", 1)
@@ -572,7 +573,7 @@ class ExperimentConfig:
         if conditioning is not None and conditioning.seed is None:
             conditioning.seed = self.samples.seed
         if not fields or not self.samples.enabled or not (
-            self.samples.save_final_grid or self.samples.save_denoising_grids
+            self.samples.save_final_grid or self.samples.save_denoising_grids or self.samples.save_overlay_grid
         ):
             return
         if conditioning is None:

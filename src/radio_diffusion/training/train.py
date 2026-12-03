@@ -104,25 +104,10 @@ def build_data_module(config: ExperimentConfig) -> MojaveDataModule:
 
 def build_sample_callback(config: ExperimentConfig, run_dir: Path) -> SampleGridCallback:
     """Build sample generation with the configured frequency and conditioning."""
-    samples = config.samples
-    conditioning = samples.conditioning
-    values = None
-    if conditioning is not None:
-        values = {
-            "mode": conditioning.mode,
-            "seed": conditioning.seed,
-            **conditioning.values,
-        }
     return SampleGridCallback(
         output_dir=run_dir / "samples",
-        shape=config.sample_shape,
-        every_n_epochs=samples.every_n_epochs,
-        seed=samples.seed,
-        nrow=samples.nrow,
-        save_final_grid=samples.save_final_grid,
-        save_denoising_grids=samples.save_denoising_grids,
+        settings=config.samples,
         conditioning_params=config.conditioning_params,
-        conditioning=values,
     )
 
 
