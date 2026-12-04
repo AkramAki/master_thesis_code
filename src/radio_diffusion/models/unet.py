@@ -42,13 +42,13 @@ class SinusoidalTimeEmbedding(nn.Module):
         return torch.cat((angles.sin(), angles.cos()), dim=1)
 
 
-class TimeConditionedConvBlock(nn.Module):
-    """Residual convolution block conditioned on diffusion time.
+class ConditionedConvBlock(nn.Module):
+    """Residual convolution block conditioned on a per-image vector.
 
     Args:
         in_channels: Number of input feature channels.
         out_channels: Number of output feature channels.
-        time_embedding_dim: Size of the timestep embedding vector.
+        conditioning_dim: Size of the conditioning vector.
         num_groups: Number of groups used for GroupNorm.
     """
 
@@ -56,7 +56,7 @@ class TimeConditionedConvBlock(nn.Module):
         self,
         in_channels: int,
         out_channels: int,
-        time_embedding_dim: int,
+        conditioning_dim: int,
         num_groups: int = 8,
     ) -> None:
 
@@ -66,7 +66,8 @@ class TimeConditionedConvBlock(nn.Module):
 
         self.conv1 = nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1)
         self.norm1 = nn.GroupNorm(num_groups, out_channels)
-        self.time_projection = nn.Linear(time_embedding_dim, out_channels)
+        # Keep the parameter name for existing U-Net checkpoints.
+        self.time_projection = nn.Linear(conditioning_dim, out_channels)
         self.conv2 = nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1)
         self.norm2 = nn.GroupNorm(num_groups, out_channels)
         self.activation = nn.SiLU()
@@ -79,13 +80,13 @@ class TimeConditionedConvBlock(nn.Module):
     def forward(
         self,
         features: torch.Tensor,
-        time_embedding: torch.Tensor,
+        conditioning: torch.Tensor,
     ) -> torch.Tensor:
-        """Process image features using timestep conditioning.
+        """Process image features using a conditioning vector.
 
         Args:
             features: Input feature maps of shape [B, in_channels, H, W].
-            time_embedding: Timestep embeddings of shape [B, time_embedding_dim].
+            conditioning: Conditioning vectors of shape [B, conditioning_dim].
 
         Returns:
             Processed feature maps of shape [B, out_channels, H, W].
@@ -93,8 +94,8 @@ class TimeConditionedConvBlock(nn.Module):
         residual = self.residual(features)
 
         hidden = self.norm1(self.conv1(features))
-        time_features = self.time_projection(time_embedding)[:, :, None, None]
-        hidden = self.activation(hidden + time_features)
+        bias = self.time_projection(conditioning)[:, :, None, None]
+        hidden = self.activation(hidden + bias)
         hidden = self.norm2(self.conv2(hidden))
 
         return self.activation(hidden + residual)
@@ -157,6 +158,8 @@ class UNet(nn.Module):
             Level zero is the highest-resolution level. Attention is most
             practical at lower-resolution levels.
         attention_heads: Number of attention heads at each selected level.
+        extra_conditioning_dim: Number of entries appended to the time embedding
+            by a wrapper. The standalone forward pass fills them with zeros.
     """
 
     def __init__(
@@ -169,6 +172,8 @@ class UNet(nn.Module):
         num_groups: int = 8,
         attention_levels: tuple[int, ...] = (),
         attention_heads: int = 4,
+        *,
+        extra_conditioning_dim: int = 0,
     ) -> None:
         super().__init__()
         if in_channels < 1:
@@ -179,6 +184,8 @@ class UNet(nn.Module):
             raise ValueError("channels must contain at least two positive sizes.")
         if num_groups < 1 or attention_heads < 1:
             raise ValueError("num_groups and attention_heads must be positive.")
+        if extra_conditioning_dim < 0:
+            raise ValueError("extra_conditioning_dim must be nonnegative.")
 
         levels = len(channels)
         if isinstance(blocks_per_level, int):
@@ -206,6 +213,8 @@ class UNet(nn.Module):
         self.blocks_per_level = block_counts
         self.attention_levels = frozenset(attention_levels)
         self.time_embedding = SinusoidalTimeEmbedding(time_embedding_dim)
+        self.extra_conditioning_dim = extra_conditioning_dim
+        conditioning_dim = time_embedding_dim + extra_conditioning_dim
 
         self.encoder_blocks = nn.ModuleList()
         self.encoder_attention = nn.ModuleList()
@@ -214,10 +223,10 @@ class UNet(nn.Module):
         for level, level_channels in enumerate(channels):
             self.encoder_blocks.append(
                 nn.ModuleList(
-                    TimeConditionedConvBlock(
+                    ConditionedConvBlock(
                         in_channels if level == 0 and block_index == 0 else level_channels,
                         level_channels,
-                        time_embedding_dim,
+                        conditioning_dim,
                         num_groups=num_groups,
                     )
                     for block_index in range(block_counts[level])
@@ -244,10 +253,10 @@ class UNet(nn.Module):
                 )
 
         bottleneck_channels = channels[-1]
-        self.bottleneck = TimeConditionedConvBlock(
+        self.bottleneck = ConditionedConvBlock(
             bottleneck_channels,
             bottleneck_channels,
-            time_embedding_dim,
+            conditioning_dim,
             num_groups=num_groups,
         )
 
@@ -265,18 +274,18 @@ class UNet(nn.Module):
                 )
             )
             blocks = [
-                TimeConditionedConvBlock(
+                ConditionedConvBlock(
                     level_channels * 2,
                     level_channels,
-                    time_embedding_dim,
+                    conditioning_dim,
                     num_groups=num_groups,
                 )
             ]
             blocks.extend(
-                TimeConditionedConvBlock(
+                ConditionedConvBlock(
                     level_channels,
                     level_channels,
-                    time_embedding_dim,
+                    conditioning_dim,
                     num_groups=num_groups,
                 )
                 for _ in range(block_counts[level] - 1)
@@ -304,6 +313,15 @@ class UNet(nn.Module):
         Inputs have shape [B, in_channels, H, W] and timesteps have shape [B].
         Predictions have shape [B, out_channels, H, W].
         """
+        self._validate_inputs(noisy_images, timesteps)
+        embedding = self.time_embedding(timesteps)
+        if self.extra_conditioning_dim:
+            embedding = nn.functional.pad(embedding, (0, self.extra_conditioning_dim))
+        return self._forward_with_embedding(noisy_images, embedding)
+
+    def _validate_inputs(
+        self, noisy_images: torch.Tensor, timesteps: torch.Tensor
+    ) -> None:
         if noisy_images.ndim != 4 or noisy_images.shape[1] != self.in_channels:
             raise ValueError(
                 "noisy_images must be shaped [B, in_channels, H, W]."
@@ -320,19 +338,22 @@ class UNet(nn.Module):
         if timesteps.shape != (noisy_images.shape[0],):
             raise ValueError("timesteps must be shaped [B].")
 
-        time_embedding = self.time_embedding(timesteps)
+    def _forward_with_embedding(
+        self, noisy_images: torch.Tensor, embedding: torch.Tensor
+    ) -> torch.Tensor:
+        """Run the encoder and decoder with an embedding for each image."""
         hidden = noisy_images
         skip_features = []
 
         for level, blocks in enumerate(self.encoder_blocks):
             for block in blocks:
-                hidden = block(hidden, time_embedding)
+                hidden = block(hidden, embedding)
             hidden = self.encoder_attention[level](hidden)
             if level < len(self.channels) - 1:
                 skip_features.append(hidden)
                 hidden = self.downsample[level](hidden)
 
-        hidden = self.bottleneck(hidden, time_embedding)
+        hidden = self.bottleneck(hidden, embedding)
         for upsample, blocks, attention, skip in zip(
             self.upsample,
             self.decoder_blocks,
@@ -342,7 +363,7 @@ class UNet(nn.Module):
             hidden = upsample(hidden)
             hidden = torch.cat((hidden, skip), dim=1)
             for block in blocks:
-                hidden = block(hidden, time_embedding)
+                hidden = block(hidden, embedding)
             hidden = attention(hidden)
 
         return self.output_conv(hidden)
@@ -382,7 +403,7 @@ class CompactUNet(nn.Module):
 
         self.time_embedding = SinusoidalTimeEmbedding(time_embedding_dim)
 
-        self.encoder_first = TimeConditionedConvBlock(
+        self.encoder_first = ConditionedConvBlock(
             in_channels,
             encoder_channels,
             time_embedding_dim,
@@ -395,7 +416,7 @@ class CompactUNet(nn.Module):
             stride=2,
             padding=1,
         )
-        self.encoder_second = TimeConditionedConvBlock(
+        self.encoder_second = ConditionedConvBlock(
             middle_channels,
             middle_channels,
             time_embedding_dim,
@@ -409,7 +430,7 @@ class CompactUNet(nn.Module):
             padding=1,
         )
 
-        self.bottleneck = TimeConditionedConvBlock(
+        self.bottleneck = ConditionedConvBlock(
             bottleneck_channels,
             bottleneck_channels,
             time_embedding_dim,
@@ -422,7 +443,7 @@ class CompactUNet(nn.Module):
             kernel_size=2,
             stride=2,
         )
-        self.decoder_second = TimeConditionedConvBlock(
+        self.decoder_second = ConditionedConvBlock(
             middle_channels + middle_channels,
             middle_channels,
             time_embedding_dim,
@@ -434,7 +455,7 @@ class CompactUNet(nn.Module):
             kernel_size=2,
             stride=2,
         )
-        self.decoder_first = TimeConditionedConvBlock(
+        self.decoder_first = ConditionedConvBlock(
             encoder_channels + encoder_channels,
             encoder_channels,
             time_embedding_dim,

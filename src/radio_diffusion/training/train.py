@@ -24,6 +24,7 @@ from radio_diffusion.data.mojave import MojaveDataModule
 from radio_diffusion.diffusion.ddpm import GaussianDiffusion
 from radio_diffusion.load_config import ExperimentConfig
 from radio_diffusion.models.conditioned_dit import ConditionedDiT
+from radio_diffusion.models.conditioned_unet import ConditionedUNet
 from radio_diffusion.models.dit import DiT
 from radio_diffusion.models.unet import UNet
 from radio_diffusion.training.callbacks import SampleGridCallback
@@ -40,10 +41,16 @@ def build_model(config: ExperimentConfig) -> torch.nn.Module:
     settings.pop("prediction_target")
     settings.pop("conditioning_params")
     settings.pop("conditioning_settings")
-    if model_type == "unet":
+    if model_type in ("unet", "conditioned_unet"):
         for name in ("channels", "blocks_per_level", "attention_levels"):
             if isinstance(settings[name], list):
                 settings[name] = tuple(settings[name])
+        if model_type == "conditioned_unet":
+            return ConditionedUNet(
+                conditioning_params=config.conditioning_params,
+                **config.conditioning_settings,
+                **settings,
+            )
         return UNet(**settings)
     if model_type == "dit":
         return DiT(**settings)

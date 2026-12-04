@@ -9,6 +9,9 @@ from typing import Any, ClassVar, Literal
 import warnings
 
 
+_CONDITIONED_MODEL_TYPES = ("conditioned_unet", "conditioned_dit")
+
+
 def _check_type(value: Any, expected: type | tuple[type, ...], name: str) -> None:
     """Check a value's type without accepting booleans as integers."""
     if isinstance(value, bool) and expected is not bool:
@@ -252,7 +255,7 @@ class ModelSettings:
                 ConditioningSettings, self.conditioning_settings, "model.conditioning_settings"
             )
         _check_type(self.conditioning_settings, ConditioningSettings, "model.conditioning_settings")
-        if self.type != "conditioned_dit" and (
+        if self.type not in _CONDITIONED_MODEL_TYPES and (
             self.conditioning_params or self.conditioning_settings.use_validity_masks
         ):
             warnings.warn(
@@ -264,7 +267,7 @@ class ModelSettings:
 class UNetSettings(ModelSettings):
     """UNet widths, blocks, time embedding, and attention settings."""
 
-    type: Literal["unet"] = "unet"
+    type: Literal["unet", "conditioned_unet"] = "unet"
     channels: list[int] = field(default_factory=lambda: [64, 128, 256, 512])
     blocks_per_level: int | list[int] = 2
     time_embedding_dim: int = 128
@@ -274,8 +277,8 @@ class UNetSettings(ModelSettings):
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if self.type != "unet":
-            raise ValueError("UNet settings require model.type = 'unet'.")
+        if self.type not in ("unet", "conditioned_unet"):
+            raise ValueError("UNet settings require model.type = 'unet' or 'conditioned_unet'.")
         _check_int_list(self.channels, "model.channels", 1)
         if len(self.channels) < 2:
             raise ValueError("model.channels must contain at least two channel sizes.")
@@ -537,14 +540,14 @@ class ExperimentConfig:
     @property
     def conditioning_params(self) -> list[str]:
         """The metadata fields used by the configured model."""
-        if self.model.type != "conditioned_dit":
+        if self.model.type not in _CONDITIONED_MODEL_TYPES:
             return []
         return list(self.model.conditioning_params)
 
     @property
     def conditioning_settings(self) -> dict[str, bool]:
         """The mask settings supported by the configured model."""
-        if self.model.type != "conditioned_dit":
+        if self.model.type not in _CONDITIONED_MODEL_TYPES:
             return {}
         return {"use_validity_masks": self.model.conditioning_settings.use_validity_masks}
 
@@ -628,7 +631,12 @@ class ExperimentConfig:
         _check_type(values["model"], dict, "model")
         model_type = values["model"].get("type")
         _check_text(model_type, "model.type")
-        models = {"unet": UNetSettings, "dit": DiTSettings, "conditioned_dit": ConditionedDiTSettings}
+        models = {
+            "unet": UNetSettings,
+            "conditioned_unet": UNetSettings,
+            "dit": DiTSettings,
+            "conditioned_dit": ConditionedDiTSettings,
+        }
         if model_type not in models:
             raise ValueError(f"Unsupported model type: {model_type!r}.")
         sections = {
