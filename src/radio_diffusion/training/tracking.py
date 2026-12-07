@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 import json
+import math
 import platform
 from pathlib import Path
 import subprocess
@@ -12,6 +13,9 @@ from lightning.pytorch import LightningModule, Trainer
 from lightning.pytorch.callbacks import Callback
 from lightning.pytorch.loggers import MLFlowLogger
 import torch
+
+from radio_diffusion.load_config import ExperimentConfig
+from radio_diffusion.training.storage import StorageManager
 
 _REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 
@@ -46,12 +50,29 @@ def _git_tags() -> dict[str, str]:
     return {"git.commit": revision, "git.dirty": str(bool(status)).lower()}
 
 
-class MLflowTrackingCallback(Callback):
-    """Add MLflow after data.setup() provides a verified experiment name.
+def get_active_mlflow_experiment_id(client, experiment_name: str) -> str:
+    """Find or create the experiment, with a specific error for deleted experiments."""
+    from mlflow.exceptions import MlflowException
 
-    Lightning handles metric forwarding and successful/failed run finalization.
-    CSV stays the first logger so existing local review tools continue to work.
-    """
+    experiment = client.get_experiment_by_name(experiment_name)
+    if experiment is None:
+        try:
+            return client.create_experiment(experiment_name)
+        except MlflowException:
+            # Another launcher may have created the same experiment meanwhile.
+            experiment = client.get_experiment_by_name(experiment_name)
+            if experiment is None:
+                raise
+    if experiment.lifecycle_stage == "deleted":
+        raise ValueError(
+            f"MLflow experiment {experiment_name!r} (ID {experiment.experiment_id}) is deleted. "
+            f"Restore it on {client.tracking_uri} before launching again."
+        )
+    return experiment.experiment_id
+
+
+class MLflowTrackingCallback(Callback):
+    """Attach MLflow after dataset setup and log the run configuration and metrics."""
 
     def __init__(
         self,
@@ -61,6 +82,7 @@ class MLflowTrackingCallback(Callback):
         study: str | None = None,
         experiment_name: str | None = None,
         run_id: str | None = None,
+        comparison_config: ExperimentConfig | None = None,
     ) -> None:
         self.config = deepcopy(dict(config))
         self.run_dir = run_dir
@@ -68,6 +90,7 @@ class MLflowTrackingCallback(Callback):
         self.study = study
         self.experiment_name = experiment_name
         self.run_id = run_id
+        self.comparison_config = comparison_config
         self.logger: MLFlowLogger | None = None
 
     def setup(self, trainer: Trainer, pl_module: LightningModule, stage: str) -> None:
@@ -89,13 +112,27 @@ class MLflowTrackingCallback(Callback):
             "torch.version": str(torch.__version__),
             "lightning.version": lightning.__version__,
         }
+        experiment_name = self.experiment_name
+        if experiment_name is None:
+            group = None
+            if self.comparison_config is not None:
+                group = StorageManager.comparison_hash_for_dataset(self.comparison_config, data.data_dir)
+            experiment_name = StorageManager.mlflow_experiment_name("manual", group)
+            tags["run.origin"] = "manual"
+            if group is not None:
+                tags["comparison_hash"] = group
         if self.study is not None:
             tags["study"] = self.study
         if trainer.is_global_zero:
             tags.update(_git_tags())
+            if self.run_id is None:
+                from mlflow.tracking import MlflowClient
+
+                client = MlflowClient(tracking_uri=self.tracking_uri)
+                get_active_mlflow_experiment_id(client, experiment_name)
 
         self.logger = MLFlowLogger(
-            experiment_name=self.experiment_name or data.experiment_name,
+            experiment_name=experiment_name,
             run_name=f"{self.config['run']['name']}_{self.run_dir.name}",
             tracking_uri=self.tracking_uri,
             tags=tags,
@@ -106,9 +143,25 @@ class MLflowTrackingCallback(Callback):
         trainer.loggers = [*trainer.loggers, self.logger]
         if not trainer.is_global_zero:
             return
-        self._log_parameters(trainer, pl_module)
+        if self.run_id is None:
+            self.logger.experiment.log_artifact(
+                self.logger.run_id, str(self.run_dir / "config.toml"), artifact_path="config",
+            )
+        self._log_parameters(trainer, pl_module, experiment_name)
 
-    def _log_parameters(self, trainer: Trainer, pl_module: LightningModule) -> None:
+    def on_fit_end(self, trainer: Trainer, pl_module: LightningModule) -> None:
+        if self.run_id is not None or self.logger is None or not trainer.is_global_zero:
+            return
+        checkpoint = trainer.checkpoint_callback
+        if checkpoint.best_model_score is not None:
+            score = float(checkpoint.best_model_score)
+            if math.isfinite(score):
+                metrics = {"best_val_loss": score}
+                if checkpoint.best_epoch is not None:
+                    metrics["best_epoch"] = checkpoint.best_epoch
+                self.logger.log_metrics(metrics)
+
+    def _log_parameters(self, trainer: Trainer, pl_module: LightningModule, experiment_name: str) -> None:
         """Log verified dataset details and the resolved experiment settings."""
         data = trainer.datamodule
         resolved = deepcopy(self.config)
@@ -132,7 +185,7 @@ class MLflowTrackingCallback(Callback):
         )
         self.logger.log_hyperparams(parameters)
         print(
-            f"MLflow experiment: {self.experiment_name or data.experiment_name}\n"
+            f"MLflow experiment: {experiment_name}\n"
             f"MLflow run ID: {self.logger.run_id}\n"
             f"MLflow server: {self.tracking_uri}",
             flush=True,

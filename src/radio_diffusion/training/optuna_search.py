@@ -1,30 +1,29 @@
-"""Search model settings, keeping configs and sample grids but no model weights.
+"""Search model settings and retain the best checkpoints of each comparison group.
 
 Run from the repository root in the project environment:
     python -m radio_diffusion.training.optuna_search --study dit-search --hours 72
     python -m radio_diffusion.training.optuna_search --study dit-search --preflight
 
-Dashboard, using the storage path printed at startup:
-    optuna-dashboard /path/to/OUTPUT_ROOT/optuna_runs/optuna.journal
+The launch prints addresses and SSH forwarding commands for MLflow and Optuna Dashboard.
 
 Edit CONFIG, SEARCH_SPACE, CONDITIONING_CHOICES, SAMPLER, and PRUNER below.
-Each study is one MLflow experiment; each trial is one MLflow run. Trial TOMLs
-and sample grids live under OUTPUT_ROOT/optuna_runs/<study>/ and are uploaded
-to MLflow. OUTPUT_ROOT is read from .env; the shared journal lives alongside
-the study directories. --output and --storage override these locations.
+Each trial is an MLflow run. Trial TOMLs and sample grids are saved under
+OUTPUT_ROOT/optuna/<comparison_hash>/<study_id>/ and uploaded to MLflow.
+The study ID comes from the prepared dataset, comparison settings, and search
+definition. --output and --storage override the default output and journal paths.
 One independent worker uses each GPU in SEARCH['gpus']; --gpu selects just one.
-Copy best.toml for normal training after the search. Study history persists,
-but interrupted model training is not resumed because weights are not saved.
+Copy best.toml for normal training after the search. KEEP_BEST_N controls how
+many trial checkpoints to retain per comparison group. Study history persists.
 """
 
 import argparse
 from copy import deepcopy
-from dataclasses import asdict
 import fcntl
 import gc
 from itertools import product
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -44,15 +43,16 @@ import tomli_w
 import torch
 
 from radio_diffusion.load_config import ExperimentConfig, load_config
+from radio_diffusion.training.dashboards import ensure_mlflow_tracking_uri, optuna_dashboard_service
 from radio_diffusion.training.preflight import run_config_preflight
-from radio_diffusion.training.tracking import MLflowTrackingCallback
+from radio_diffusion.training.storage import RunSummary, StorageManager
+from radio_diffusion.training.tracking import MLflowTrackingCallback, get_active_mlflow_experiment_id
 from radio_diffusion.training.train import (
+    TrainingCancelled,
     _config_values,
     _get_tracking_uri,
     build_data_module,
-    build_sample_callback,
-    build_training_module,
-    seed_experiment,
+    run_training,
 )
 
 
@@ -81,6 +81,7 @@ CONFIG = {
             "transform": "linear",
             "bounds": "per_image",
             "log_scale": 1.0,
+            "inverse_out_of_bounds": "linear",
         },
     },
     "model": {
@@ -123,6 +124,7 @@ CONFIG = {
 
 # Each key is a dotted CONFIG path; each list contains candidate values.
 # Add another scalar setting, e.g. "optimizer.learning_rate": [0.0001, 0.0003].
+# Keep the dataset and evaluation settings fixed in CONFIG for each study.
 # Widths must divide by heads; patch sizes must divide both image dimensions.
 # These example ranges have not been checked against the server's GPU memory.
 SEARCH_SPACE = {
@@ -131,8 +133,6 @@ SEARCH_SPACE = {
     "model.depth": [8, 12, 16],
     "model.mlp_ratio": [2.0, 4.0],
     "model.num_heads": [4, 8, 16],
-    # Signed log1p preserves negative pixels; log_scale stays fixed in CONFIG.
-    "data.normalization.transform": ["linear", "signed_log1p"],
 }
 
 # Named combinations are one additional categorical parameter. Use {} to keep
@@ -166,8 +166,11 @@ PRUNER = {
 SEARCH = {
     "study": "dit-search", "hours": 72, "storage": "optuna.journal",
     "gpus": [1, 2, 3],
-    "output_dir": "optuna_runs", "preflight": False,
+    "output_dir": "optuna", "preflight": False,
 }
+# Keep this many best checkpoints per comparison group across all its studies.
+KEEP_BEST_N = 8
+_OPTUNA_WORKER_ENV = "RADIO_DIFFUSION_OPTUNA_WORKER"
 
 
 def parse_args() -> argparse.Namespace:
@@ -175,11 +178,11 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--study", default=SEARCH["study"])
-    parser.add_argument("--experiment", help="MLflow experiment; defaults to --study.")
-    parser.add_argument("--storage", type=Path, help="Journal path; defaults to OUTPUT_ROOT/optuna_runs/optuna.journal.")
+    parser.add_argument("--study", default=SEARCH["study"], help="Search label used for tracking.")
+    parser.add_argument("--experiment", help="Override the default MLflow experiment for this comparison group.")
+    parser.add_argument("--storage", type=Path, help="Journal path; defaults to optuna.journal under --output.")
     parser.add_argument("--gpu", type=int, help="Run one worker on this visible GPU index.")
-    parser.add_argument("--output", type=Path, help="Output directory; defaults to OUTPUT_ROOT/optuna_runs.")
+    parser.add_argument("--output", type=Path, help="Output directory; defaults to OUTPUT_ROOT/optuna.")
     parser.add_argument(
         "--hours", type=float, default=SEARCH["hours"], help="Search budget per launch (default: 72).",
     )
@@ -206,12 +209,11 @@ def parse_args() -> argparse.Namespace:
         parser.error("--trials must be positive.")
     args.output = (args.output or get_path("OUTPUT_ROOT") / SEARCH["output_dir"]).expanduser().resolve()
     args.storage = (args.storage or args.output / SEARCH["storage"]).expanduser().resolve()
-    args.experiment = args.experiment or args.study
     return args
 
 
-def search_choices() -> dict[str, list]:
-    """Collect scalar choices and optional named conditioning combinations."""
+def collect_search_parameter_choices() -> dict[str, list]:
+    """Return the allowed values for each parameter Optuna can choose."""
     choices = deepcopy(SEARCH_SPACE)
     if "model.type" in choices:
         raise ValueError("Keep model.type fixed in CONFIG.")
@@ -229,10 +231,10 @@ def search_choices() -> dict[str, list]:
     return choices
 
 
-def trial_config(trial, args: argparse.Namespace) -> ExperimentConfig:
-    """Apply sampled values to a fresh copy of the fixed settings."""
+def build_config_from_trial_suggestions(trial, args: argparse.Namespace) -> ExperimentConfig:
+    """Ask Optuna for trial values and apply them to a copy of the base config."""
     values = deepcopy(CONFIG)
-    for path, choices in search_choices().items():
+    for path, choices in collect_search_parameter_choices().items():
         selected = trial.suggest_categorical(path, choices)
         if path == "conditioning":
             values["model"]["conditioning_params"] = list(CONDITIONING_CHOICES[selected])
@@ -252,12 +254,13 @@ def trial_config(trial, args: argparse.Namespace) -> ExperimentConfig:
 
 
 def validate_search(args: argparse.Namespace) -> ExperimentConfig:
-    """Check candidate combinations before spending training time."""
-    choices = search_choices()
+    """Check that all candidate configs are valid and can share one study."""
+    choices = collect_search_parameter_choices()
+    study_comparison_settings = None
     for candidate in product(*choices.values()):
         parameters = dict(zip(choices, candidate))
         try:
-            config = trial_config(optuna.trial.FixedTrial(parameters), args)
+            config = build_config_from_trial_suggestions(optuna.trial.FixedTrial(parameters), args)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"Invalid search combination {parameters}: {exc}") from exc
         devices = config.trainer.devices
@@ -265,6 +268,18 @@ def validate_search(args: argparse.Namespace) -> ExperimentConfig:
             raise ValueError("Search trials support one device; use devices=1 or devices=[index].")
         if not config.tracking.enabled:
             raise ValueError("Enable CONFIG['tracking']['enabled'] for the search.")
+        # Compare config settings before preparing the dataset and getting its real hash.
+        candidate_comparison_settings = (
+            config.data.data_dir,
+            config.data.image_size,
+            StorageManager.comparison_hash(config, data_hash="unprepared-dataset"),
+        )
+        if study_comparison_settings is None:
+            study_comparison_settings = candidate_comparison_settings
+        elif candidate_comparison_settings != study_comparison_settings:
+            raise ValueError(
+                "Keep the dataset, split, normalization, loss and prediction target fixed within a study."
+            )
     _get_tracking_uri(config)
     if args.preflight and not torch.cuda.is_available():
         raise RuntimeError("--preflight requires a visible CUDA GPU.")
@@ -280,7 +295,7 @@ def make_sampler(args: argparse.Namespace):
         )
     if args.sampler == "random":
         return optuna.samplers.RandomSampler(seed=seed)
-    return optuna.samplers.GridSampler(search_choices(), seed=SAMPLER["seed"])
+    return optuna.samplers.GridSampler(collect_search_parameter_choices(), seed=SAMPLER["seed"])
 
 
 def make_pruner(args: argparse.Namespace):
@@ -296,26 +311,47 @@ def make_pruner(args: argparse.Namespace):
     )
 
 
-def create_study(args: argparse.Namespace) -> optuna.Study:
-    """Resume a study only when its experiment and search settings match."""
-    settings = {
-        "config": CONFIG, "search_space": SEARCH_SPACE,
+def get_search_settings(args: argparse.Namespace) -> dict:
+    """Return the settings recorded in the journal and used to identify a study."""
+    config = deepcopy(CONFIG)
+    config["trainer"].pop("devices", None)
+    config["trainer"]["max_epochs"] = args.epochs
+    config["samples"]["every_n_epochs"] = args.sample_every
+    return {
+        "config": config, "search_space": SEARCH_SPACE,
         "conditioning": CONDITIONING_CHOICES,
         "sampler": {**SAMPLER, "name": args.sampler},
         "pruner": {**PRUNER, "name": args.pruner, "min_epochs": args.prune_after},
-        "epochs": args.epochs, "sample_every": args.sample_every,
-        "experiment": args.experiment, "preflight": args.preflight,
+        "preflight": args.preflight,
     }
+
+
+def get_dataset_comparison_hash(config: ExperimentConfig, storage: StorageManager) -> str:
+    """Prepare or reuse the training dataset and return its comparison hash."""
+    data = build_data_module(config)
+    data.prepare_data()
+    comparison_hash = storage.comparison_hash_for_dataset(config, data.data_dir)
+    if comparison_hash is None:
+        raise ValueError(f"Expected a completed dataset summary with sample checksums in {data.data_dir}.")
+    return comparison_hash
+
+
+def create_study(args: argparse.Namespace, comparison_hash: str) -> optuna.Study:
+    """Open the journal study identified by its comparison group and search settings."""
+    settings = get_search_settings(args)
+    study_id = StorageManager.study_id(comparison_hash, settings)
     args.storage.parent.mkdir(parents=True, exist_ok=True)
     study = optuna.create_study(
-        study_name=args.study, storage=JournalStorage(JournalFileBackend(str(args.storage))),
+        study_name=study_id, storage=JournalStorage(JournalFileBackend(str(args.storage))),
         direction="minimize", sampler=make_sampler(args), pruner=make_pruner(args),
         load_if_exists=True,
     )
     previous = study.user_attrs.get("search_settings")
     if previous is not None and previous != settings:
-        raise ValueError("Search settings changed. Choose a new --study name.")
-    study.set_user_attr("search_settings", settings)
+        raise ValueError(f"The saved search settings do not match study {study_id}.")
+    if previous is None:
+        study.set_user_attr("search_settings", settings)
+        study.set_user_attr("comparison_hash", comparison_hash)
     return study
 
 
@@ -327,41 +363,42 @@ def without_none(values: dict) -> dict:
     }
 
 
-def save_trial_config(trial, config: ExperimentConfig, args: argparse.Namespace):
-    """Write a complete config that normal training can load directly."""
-    run_dir = args.output / args.study / f"trial_{trial.number:05d}"
-    run_dir.mkdir(parents=True, exist_ok=False)
+def save_trial_config(
+    trial: optuna.Trial, config: ExperimentConfig, storage: StorageManager,
+) -> tuple[ExperimentConfig, Path]:
+    """Save the generated TOML through storage and record its path in Optuna."""
+    config_toml = tomli_w.dumps(without_none(_config_values(config)))
+    run_dir = storage.create_optuna_trial(
+        trial.study.user_attrs["comparison_hash"], trial.study.study_name, trial.number, config_toml,
+    )
     path = run_dir / "config.toml"
-    with path.open("wb") as destination:
-        tomli_w.dump(without_none(_config_values(config)), destination)
     config = load_config(path)
     trial.set_user_attr("run_dir", str(run_dir))
     trial.set_user_attr("config_path", str(path))
     return config, run_dir
 
 
-def start_mlflow_run(trial, config: ExperimentConfig, args: argparse.Namespace):
+def start_mlflow_run(trial, args: argparse.Namespace):
     """Give every tested model a run, including models rejected by preflight."""
-    client = MlflowClient(tracking_uri=_get_tracking_uri(config))
-    experiment = client.get_experiment_by_name(args.experiment)
-    experiment_id = experiment.experiment_id if experiment else client.create_experiment(args.experiment)
+    client = MlflowClient(tracking_uri=args.tracking_uri)
     run = client.create_run(
-        experiment_id, run_name=f"trial_{trial.number:05d}",
+        args.experiment_id, run_name=f"{args.study}/{trial.study.study_name}/trial_{trial.number:05d}",
         tags={
             "optuna.study": args.study, "optuna.trial": str(trial.number),
+            "optuna.study_id": trial.study.study_name, "run.origin": "optuna",
+            "comparison_hash": trial.study.user_attrs["comparison_hash"],
             "optuna.state": "RUNNING", "optuna.sampler": args.sampler,
             "optuna.pruner": args.pruner,
             "optuna.gpu": str(getattr(args, "gpu", None)),
         },
     )
     trial.set_user_attr("mlflow_run_id", run.info.run_id)
-    trial.set_user_attr("mlflow_experiment_id", experiment_id)
+    trial.set_user_attr("mlflow_experiment_id", args.experiment_id)
     return client, run.info.run_id
 
 
 def cleanup_memory() -> None:
-    """Release discarded model cycles and compilation caches between trials."""
-    torch.compiler.reset()
+    """Release memory from discarded trial models."""
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -387,6 +424,10 @@ class TrialFeedback(Callback):
     def __init__(self, trial) -> None:
         self.trial = trial
         self.best_score = math.inf
+        self.pruned = False
+
+    def on_fit_start(self, trainer: Trainer, pl_module) -> None:
+        self.trial.set_user_attr("model_parameters", sum(p.numel() for p in pl_module.model.parameters()))
 
     def on_validation_end(self, trainer: Trainer, pl_module) -> None:
         if trainer.sanity_checking:
@@ -401,71 +442,85 @@ class TrialFeedback(Callback):
         self.trial.set_user_attr("best_val_loss", self.best_score)
         self.trial.report(value, step=trainer.current_epoch + 1)
         if self.trial.should_prune():
-            raise optuna.TrialPruned(f"Stopped after {trainer.current_epoch + 1} epochs.")
+            # Stop after Lightning's checkpoint callback can save this epoch.
+            self.pruned = True
+            trainer.should_stop = True
 
 
-def build_search_trainer(config, args, run_dir: Path, run_id: str, feedback):
-    """Reuse tracking and sample callbacks, without any checkpoint callback."""
+def fit_trial(trial, config, args, run_dir: Path, run_id: str) -> RunSummary:
+    """Train a trial with Optuna's pruning callback and best checkpoint only."""
+    feedback = TrialFeedback(trial)
     tracking = MLflowTrackingCallback(
         config=_config_values(config), run_dir=run_dir,
-        tracking_uri=_get_tracking_uri(config), study=args.study,
+        tracking_uri=args.tracking_uri, study=args.study,
         experiment_name=args.experiment, run_id=run_id,
     )
-    callbacks = [tracking, feedback]
-    if config.samples.enabled:
-        callbacks.append(build_sample_callback(config, run_dir))
-    return Trainer(
-        **asdict(config.trainer), default_root_dir=run_dir,
-        logger=False, callbacks=callbacks, enable_checkpointing=False,
-        num_sanity_val_steps=0, enable_progress_bar=False,
-    )
-
-
-def fit_trial(trial, config, args, run_dir: Path, run_id: str) -> float:
-    """Train fresh weights and return only the best validation score."""
-    seed_experiment(config)
-    module = build_training_module(config)
-    data = build_data_module(config)
-    feedback = TrialFeedback(trial)
-    trainer = build_search_trainer(config, args, run_dir, run_id, feedback)
-    trial.set_user_attr("model_parameters", sum(p.numel() for p in module.model.parameters()))
-    trainer.fit(module, datamodule=data)
-    if not math.isfinite(feedback.best_score):
-        raise FloatingPointError("Training produced no finite validation score.")
-    return feedback.best_score
+    try:
+        summary = run_training(
+            config, run_dir=run_dir, extra_callbacks=[tracking, feedback], save_last=False,
+            trainer_options={"logger": False, "num_sanity_val_steps": 0, "enable_progress_bar": False},
+        )
+    except TrainingCancelled as error:
+        return error.summary
+    if feedback.pruned:
+        summary.status = "pruned"
+    return summary
 
 
 def finish_mlflow_run(client, run_id: str, trial, state: str) -> None:
-    """Distinguish pruned trials from failed training without saving models."""
+    """Record the final Optuna outcome on its MLflow run."""
     try:
         client.set_tag(run_id, "optuna.state", state)
         best = trial.user_attrs.get("best_val_loss")
         if best is not None:
             client.log_metric(run_id, "best_val_loss", best)
-        client.set_terminated(run_id, status="FAILED" if state == "FAIL" else "FINISHED")
+        status = {"FAIL": "FAILED", "CANCELLED": "KILLED"}.get(state, "FINISHED")
+        client.set_terminated(run_id, status=status)
     except Exception as exc:
         print(f"Trial {trial.number}: could not finalize MLflow run {run_id}: {exc}", flush=True)
 
 
-def objective(trial, args: argparse.Namespace) -> float:
-    """Save the trial config, optionally check memory, and train without weights on disk."""
-    config, run_dir = save_trial_config(trial, trial_config(trial, args), args)
-    client, run_id = start_mlflow_run(trial, config, args)
+def objective(trial, args: argparse.Namespace, storage: StorageManager) -> float:
+    """Train one trial, record its outcome, and apply checkpoint retention."""
+    config = build_config_from_trial_suggestions(trial, args)
+    config, run_dir = save_trial_config(trial, config, storage)
+    comparison_hash = trial.study.user_attrs["comparison_hash"]
+    client, run_id = start_mlflow_run(trial, args)
     state, started = "FAIL", monotonic()
+    summary_saved = False
     try:
         client.log_artifact(run_id, str(config.source_path), artifact_path="config")
         for name, value in trial.params.items():
             client.log_param(run_id, name, value)
         if args.preflight:
             check_preflight(trial, config, run_dir, client, run_id)
-        score = fit_trial(trial, config, args, run_dir, run_id)
+        summary = fit_trial(trial, config, args, run_dir, run_id)
+        score = summary.best_val_loss
+        if summary.status == "completed" and (score is None or summary.best_checkpoint is None):
+            raise FloatingPointError("Training produced no scored checkpoint.")
+        trial.set_user_attr("best_val_loss", score)
+        storage.write_run_summary(run_dir, summary, config=config, comparison_hash=comparison_hash)
+        summary_saved = True
+        storage.retain_best_optuna_checkpoints(comparison_hash, KEEP_BEST_N)
+        if summary.status == "pruned":
+            raise optuna.TrialPruned("Stopped by the validation pruner.")
+        if summary.status == "cancelled":
+            raise KeyboardInterrupt
         state = "COMPLETE"
         return score
     except optuna.TrialPruned:
         state = "PRUNED"
         raise
+    except KeyboardInterrupt:
+        state = "CANCELLED"
+        if not summary_saved:
+            storage.write_run_summary(run_dir, RunSummary(status="cancelled"), comparison_hash=comparison_hash)
+        raise
     except Exception as exc:
         trial.set_user_attr("error", str(exc))
+        if not summary_saved:
+            storage.discard_optuna_trial_checkpoints(run_dir)
+            storage.write_run_summary(run_dir, RunSummary(status="failed"), comparison_hash=comparison_hash)
         raise
     finally:
         trial.set_user_attr("elapsed_seconds", monotonic() - started)
@@ -488,26 +543,26 @@ def after_trial(study, trial) -> None:
     cleanup_memory()
 
 
-def optimize_worker(study, args: argparse.Namespace) -> None:
+def optimize_worker(study, args: argparse.Namespace, storage: StorageManager) -> None:
     """Run sequential trials on one GPU, sharing study history with the others."""
-    print(f"Worker GPU: {args.gpu}; study: {args.study}", flush=True)
+    print(f"Worker GPU: {args.gpu}; study: {study.study_name}", flush=True)
     study.optimize(
-        lambda trial: objective(trial, args), n_trials=args.trials,
+        lambda trial: objective(trial, args, storage), n_trials=args.trials,
         timeout=args.hours * 3600, n_jobs=1, gc_after_trial=True,
         catch=(torch.cuda.OutOfMemoryError, FloatingPointError), callbacks=[after_trial],
     )
 
 
-def launch_workers(args: argparse.Namespace, config: ExperimentConfig) -> None:
+def launch_workers(args: argparse.Namespace) -> None:
     """Start one process per selected GPU and stop the others on a fatal error."""
     gpus = SEARCH["gpus"]
     if not gpus or len(set(gpus)) != len(gpus):
         raise ValueError("SEARCH['gpus'] must contain distinct GPU indices.")
     if any(gpu < 0 or gpu >= torch.cuda.device_count() for gpu in gpus):
         raise ValueError(f"GPU indices {gpus} are not all visible to PyTorch.")
-    client = MlflowClient(tracking_uri=_get_tracking_uri(config))
-    if client.get_experiment_by_name(args.experiment) is None:
-        client.create_experiment(args.experiment)
+    worker_environment = {
+        **os.environ, _OPTUNA_WORKER_ENV: "1", "MLFLOW_TRACKING_URI": args.tracking_uri,
+    }
     processes = {}
     try:
         for gpu in gpus:
@@ -515,7 +570,7 @@ def launch_workers(args: argparse.Namespace, config: ExperimentConfig) -> None:
                 sys.executable, "-m", "radio_diffusion.training.optuna_search",
                 *sys.argv[1:], "--gpu", str(gpu),
             ]
-            processes[subprocess.Popen(command)] = gpu
+            processes[subprocess.Popen(command, env=worker_environment)] = gpu
         while processes:
             for process, gpu in list(processes.items()):
                 code = process.poll()
@@ -549,19 +604,31 @@ def print_result(study) -> int:
 def main() -> int:
     """Launch the GPU pool, or run a single worker selected with --gpu."""
     args = parse_args()
+    if KEEP_BEST_N < 0:
+        raise ValueError("KEEP_BEST_N must be nonnegative.")
     if args.gpu is not None:
         torch.cuda.set_device(args.gpu)
     config = validate_search(args)
-    study = create_study(args)
+    storage = StorageManager(args.output.parent, optuna_root=args.output)
+    comparison_hash = get_dataset_comparison_hash(config, storage)
+    args.tracking_uri = ensure_mlflow_tracking_uri()
+    args.experiment = args.experiment or storage.mlflow_experiment_name("optuna", comparison_hash)
+    client = MlflowClient(tracking_uri=args.tracking_uri)
+    args.experiment_id = get_active_mlflow_experiment_id(client, args.experiment)
+    study = create_study(args, comparison_hash)
+    if _OPTUNA_WORKER_ENV not in os.environ:
+        optuna_dashboard_service(args.storage).start()
+    study_dir = storage.get_optuna_study_directory(comparison_hash, study.study_name)
     print(
-        f"Study: {study.study_name}\nMLflow experiment: {args.experiment}\n"
-        f"Storage: {args.storage}\nOutput directory: {args.output / args.study}", flush=True,
+        f"Study: {args.study} ({study.study_name})\nComparison group: {comparison_hash}\n"
+        f"MLflow experiment: {args.experiment}\nStorage: {args.storage}\n"
+        f"Output directory: {study_dir}", flush=True,
     )
     print("The budget stops new trials; active trials can finish afterward.", flush=True)
     if args.gpu is None and config.trainer.accelerator != "cpu":
-        launch_workers(args, config)
+        launch_workers(args)
     else:
-        optimize_worker(study, args)
+        optimize_worker(study, args, storage)
         if args.gpu is not None:
             return 0
     return print_result(study)

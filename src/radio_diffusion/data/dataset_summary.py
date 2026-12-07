@@ -4,6 +4,7 @@ Dataset length counts input observations; sample count counts successful saves.
 Finished means every observation was attempted, even if some or all failed.
 """
 
+from hashlib import file_digest
 import json
 import math
 from pathlib import Path
@@ -22,6 +23,7 @@ def initial_dataset_summary(
         "dataset_length": dataset_length,
         "sample_count": 0,
         "sample_files": [],
+        "sample_checksums": {},
         "failed_observations": [],
         "unexpected_sample_files": [],
         "metadata_schema": metadata_schema,
@@ -42,11 +44,21 @@ def write_dataset_summary(output_dir: Path, summary: dict) -> None:
     temporary_path.replace(path)
 
 
+def _calculate_sample_checksums(output_dir: Path, sample_files: list[str]) -> dict[str, str]:
+    """Return SHA-256 checksums of the sample files saved by preprocessing."""
+    checksums = {}
+    for name in sample_files:
+        with (output_dir / name).open("rb") as sample_file:
+            checksums[name] = file_digest(sample_file, "sha256").hexdigest()
+    return checksums
+
+
 def finish_dataset_summary(
     output_dir: Path, summary: dict, metadata_rows: dict, failures: list,
 ) -> None:
-    """Save results after all observations were attempted, including failures."""
+    """Save checksums and outcomes once all observations have been attempted."""
     summary["sample_files"] = sorted(metadata_rows)
+    summary["sample_checksums"] = _calculate_sample_checksums(output_dir, summary["sample_files"])
     summary["sample_count"] = len(metadata_rows)
     summary["failed_observations"] = [
         {"filename": filename, "error": error} for filename, error in sorted(failures)

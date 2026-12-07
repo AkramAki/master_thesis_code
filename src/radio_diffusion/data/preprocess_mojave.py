@@ -181,16 +181,14 @@ def _settings_values(settings: PreprocessingSettings) -> dict:
     return values
 
 
-def _dataset_is_current(settings: PreprocessingSettings, observations: list[tuple]) -> bool:
-    """Check the completed definition, processing parameters and saved file set."""
+def _dataset_is_current(
+    settings: PreprocessingSettings, observations: list[tuple], preprocessing_hash: str,
+) -> bool:
+    """Check the completed preprocessing recipe, inputs and saved sample manifest."""
     summary_path = settings.output_dir / "dataset_summary.json"
-    values = _settings_values(settings)
-    parameters = {
-        name: values[name]
-        for name in ("input_dir", "uv_dir", "image_size", "noise_method", "jet_orientation", "ridgeline")
-    }
     if not compare_hash_to_current_hash(
-        summary_path, len(observations), preprocessing_settings=parameters,
+        summary_path, preprocessing_hash, len(observations),
+        input_locations={"input_dir": str(settings.input_dir), "uv_dir": str(settings.uv_dir)},
     ):
         return False
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
@@ -205,6 +203,9 @@ def _dataset_is_current(settings: PreprocessingSettings, observations: list[tupl
     ):
         return False
     expected_files = set(sample_files)
+    sample_checksums = summary.get("sample_checksums")
+    if not isinstance(sample_checksums, dict) or sample_checksums.keys() != expected_files:
+        return False
     attempted = {name.removesuffix(".icn.pt") + ".icn.fits.gz" for name in sample_files}
     attempted.update(row["filename"] for row in failures)
     saved_files = {
@@ -313,13 +314,16 @@ def preprocess_data(settings: PreprocessingSettings | None = None) -> None:
         raise FileNotFoundError(f"No FITS files found in {settings.input_dir}")
     if settings.output_dir.exists() and not settings.output_dir.is_dir():
         raise NotADirectoryError(f"Mojave data path is not a directory: {settings.output_dir}")
-    if _dataset_is_current(settings, observations):
+    values = _settings_values(settings)
+    preprocessing_hash = calculate_preprocessing_hash({
+        name: values[name] for name in ("image_size", "noise_method", "jet_orientation", "ridgeline")
+    })
+    if _dataset_is_current(settings, observations, preprocessing_hash):
         print(f"MOJAVE dataset is up to date: {settings.output_dir}", flush=True)
         return
     settings.output_dir.mkdir(parents=True, exist_ok=True)
     summary = initial_dataset_summary(
-        len(observations), calculate_preprocessing_hash(len(observations)),
-        METADATA_SCHEMA, _settings_values(settings),
+        len(observations), preprocessing_hash, METADATA_SCHEMA, values,
     )
     # Invalidate an earlier success before overwriting any image files.
     write_dataset_summary(settings.output_dir, summary)

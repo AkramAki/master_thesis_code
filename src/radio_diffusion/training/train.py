@@ -1,22 +1,22 @@
 """Build training components and run one validated experiment."""
 
+from collections.abc import Sequence
 from dataclasses import asdict
-from datetime import datetime
 from importlib.util import find_spec
+import math
 import os
 from pathlib import Path
-import shutil
-from typing import Any, Callable
+from typing import Any, Literal
 from urllib.parse import urlsplit
-from uuid import uuid4
 
-from radio_diffusion.paths import REPOSITORY_ROOT, get_path, load_env
+from radio_diffusion.paths import REPOSITORY_ROOT, load_env
 
 load_env()
 
 from lightning.pytorch import Trainer, seed_everything
 from lightning.pytorch.callbacks import Callback, ModelCheckpoint
 from lightning.pytorch.loggers import CSVLogger
+from lightning.pytorch.utilities.exceptions import SIGTERMException
 from lightning.pytorch.utilities.rank_zero import rank_zero_only
 import torch
 
@@ -30,7 +30,33 @@ from radio_diffusion.models.unet import UNet
 from radio_diffusion.training.callbacks import SampleGridCallback
 from radio_diffusion.training.losses import WeightedLoss
 from radio_diffusion.training.module import DDPMModule
+from radio_diffusion.training.storage import RunSummary
 from radio_diffusion.training.tracking import MLflowTrackingCallback
+
+
+class TrainingCancelled(KeyboardInterrupt):
+    """Carry the summary of a cancelled run to its launcher."""
+
+    def __init__(self, summary: RunSummary) -> None:
+        super().__init__("Training cancelled.")
+        self.summary = summary
+
+
+class ValidationCheckpoint(ModelCheckpoint):
+    """Remember the epoch whose validation score produced the best checkpoint."""
+
+    best_epoch: int | None = None
+    was_cancelled = False
+
+    def on_validation_end(self, trainer: Trainer, pl_module: DDPMModule) -> None:
+        previous_best = self.best_model_score
+        super().on_validation_end(trainer, pl_module)
+        if self.best_model_path and self.best_model_score is not previous_best:
+            self.best_epoch = trainer.current_epoch + 1
+
+    def on_exception(self, trainer: Trainer, pl_module: DDPMModule, exception: BaseException) -> None:
+        self.was_cancelled = isinstance(exception, (KeyboardInterrupt, SIGTERMException))
+        super().on_exception(trainer, pl_module, exception)
 
 
 def build_model(config: ExperimentConfig) -> torch.nn.Module:
@@ -122,16 +148,18 @@ def build_callbacks(
     config: ExperimentConfig,
     run_dir: Path,
     tracking_uri: str | None,
+    *,
+    save_last: bool = True,
 ) -> list[Callback]:
     """Build checkpoint, sample, and optional MLflow callbacks."""
     callbacks: list[Callback] = [
-        ModelCheckpoint(
+        ValidationCheckpoint(
             dirpath=run_dir / "checkpoints",
             filename="best",
             monitor="val_loss",
             mode="min",
             save_top_k=1,
-            save_last=True,
+            save_last=save_last,
             auto_insert_metric_name=False,
             save_on_train_epoch_end=False,
         )
@@ -145,22 +173,29 @@ def build_callbacks(
                 run_dir=run_dir,
                 tracking_uri=tracking_uri,
                 study=config.tracking.study,
+                comparison_config=config,
             )
         )
     return callbacks
 
 
-def build_trainer(config: ExperimentConfig) -> Trainer:
-    """Build the Trainer, run directory, loggers, and training callbacks."""
-    tracking_uri = _get_tracking_uri(config)
-    run_dir = _create_run_directory(config)
-    callbacks = build_callbacks(config, run_dir, tracking_uri)
-    return Trainer(
-        **asdict(config.trainer),
-        default_root_dir=run_dir,
-        logger=CSVLogger(save_dir=str(run_dir), name="logs"),
-        callbacks=callbacks,
-    )
+def build_trainer(
+    config: ExperimentConfig,
+    run_dir: Path,
+    *,
+    extra_callbacks: Sequence[Callback] = (),
+    save_last: bool = True,
+    trainer_options: dict[str, Any] | None = None,
+) -> Trainer:
+    """Build a trainer for the run, including callbacks supplied by its launcher."""
+    has_tracking_callback = any(isinstance(callback, MLflowTrackingCallback) for callback in extra_callbacks)
+    tracking_uri = None if has_tracking_callback else _get_tracking_uri(config)
+    callbacks = build_callbacks(config, run_dir, tracking_uri, save_last=save_last)
+    options = {**asdict(config.trainer), **(trainer_options or {})}
+    if "logger" not in options:
+        options["logger"] = CSVLogger(save_dir=str(run_dir), name="logs")
+    options.update(default_root_dir=run_dir, callbacks=[*callbacks, *extra_callbacks])
+    return Trainer(**options)
 
 
 def _config_values(config: ExperimentConfig) -> dict[str, Any]:
@@ -188,29 +223,6 @@ def _get_tracking_uri(config: ExperimentConfig) -> str | None:
     if endpoint.scheme not in ("http", "https") or not endpoint.netloc:
         raise ValueError("MLFLOW_TRACKING_URI must be an HTTP(S) tracking server URL.")
     return tracking_uri
-
-
-def _create_run_directory(config: ExperimentConfig) -> Path:
-    """Choose a run directory and save the source config on rank zero."""
-    source_path = config.source_path.expanduser().resolve()
-    if not source_path.is_file():
-        raise FileNotFoundError(f"Experiment config does not exist: {source_path}")
-    height, width = config.sample_shape[2:]
-    image_size = str(height) if height == width else f"{height}x{width}"
-    output_root = get_path("OUTPUT_ROOT") / f"{config.data.type}_{image_size}" / config.run.name
-    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    run_dir = output_root / f"{timestamp}_{uuid4().hex[:6]}"
-    # DDP workers resolve the shared checkpoint directory during Trainer setup.
-    if rank_zero_only.rank == 0:
-        run_dir.mkdir(parents=True, exist_ok=False)
-        shutil.copy2(source_path, run_dir / "config.toml")
-        print(
-            f"Run directory: {run_dir}\n"
-            f"Checkpoints: {run_dir / 'checkpoints'}\n"
-            f"CSV metrics: {run_dir / 'logs'}",
-            flush=True,
-        )
-    return run_dir
 
 
 def seed_experiment(config: ExperimentConfig) -> None:
@@ -260,47 +272,80 @@ def _format_batch_summary(config: ExperimentConfig) -> str:
 def _prepare_training_outputs(
     config: ExperimentConfig,
     module: DDPMModule,
+    run_dir: Path,
     trainer: Trainer,
-    on_run_created: Callable[[Path], None] | None,
 ) -> None:
-    """Print and save the summary, then report the new run directory."""
+    """Print the chosen output paths and save the model summary."""
     if rank_zero_only.rank != 0:
         return
     summary = format_model_size_summary(module.model) + "\n" + _format_batch_summary(config)
-    run_dir = Path(trainer.checkpoint_callback.dirpath).parent
-    print(f"Model size:\n{summary}", flush=True)
+    csv_location = ""
+    if any(isinstance(logger, CSVLogger) for logger in trainer.loggers):
+        csv_location = f"CSV metrics: {run_dir / 'logs'}\n"
+    print(
+        f"Run directory: {run_dir}\n"
+        f"Checkpoints: {run_dir / 'checkpoints'}\n"
+        f"{csv_location}"
+        f"Model size:\n{summary}",
+        flush=True,
+    )
     (run_dir / "model_summary.txt").write_text(summary + "\n", encoding="utf-8")
-    if on_run_created is not None:
-        on_run_created(run_dir)
 
 
-def _training_result(trainer: Trainer) -> dict[str, str]:
-    """Return the run and checkpoint paths after distributed setup has resolved them."""
+def _summarize_training_run(
+    trainer: Trainer,
+    data: MojaveDataModule,
+    *,
+    status: Literal["completed", "cancelled"] = "completed",
+) -> RunSummary:
+    """Report the actual checkpoint paths, best score and prepared dataset."""
     checkpoint = trainer.checkpoint_callback
-    run_dir = Path(checkpoint.dirpath).parent
     if trainer.is_global_zero:
         print(f"Best checkpoint: {checkpoint.best_model_path}", flush=True)
-        print(f"Last checkpoint: {checkpoint.last_model_path}", flush=True)
-    return {
-        "run_dir": str(run_dir),
-        "best_checkpoint": checkpoint.best_model_path,
-        "last_checkpoint": checkpoint.last_model_path,
-    }
+        if checkpoint.last_model_path:
+            print(f"Last checkpoint: {checkpoint.last_model_path}", flush=True)
+    score = float(checkpoint.best_model_score) if checkpoint.best_model_score is not None else None
+    return RunSummary(
+        status=status,
+        best_val_loss=score if score is not None and math.isfinite(score) else None,
+        best_epoch=checkpoint.best_epoch,
+        best_checkpoint=Path(checkpoint.best_model_path) if checkpoint.best_model_path else None,
+        last_checkpoint=Path(checkpoint.last_model_path) if checkpoint.last_model_path else None,
+        dataset_dir=data.data_dir,
+    )
 
 
 def run_training(
     config: ExperimentConfig,
-    on_run_created: Callable[[Path], None] | None = None,
-) -> dict[str, str]:
-    """Build and train one experiment, returning its output paths.
-
-    config: The validated experiment settings, including the source config path.
-    on_run_created: Optional function called with the run directory before training.
-    """
+    *,
+    run_dir: Path,
+    extra_callbacks: Sequence[Callback] = (),
+    save_last: bool = True,
+    trainer_options: dict[str, Any] | None = None,
+) -> RunSummary:
+    """Train in an existing directory and report its outcome and saved checkpoints."""
+    run_dir = run_dir.expanduser().resolve()
+    if not run_dir.is_dir():
+        raise FileNotFoundError(f"Run directory does not exist: {run_dir}")
     seed_experiment(config)
     module = build_training_module(config)
     data = build_data_module(config)
-    trainer = build_trainer(config)
-    _prepare_training_outputs(config, module, trainer, on_run_created)
-    trainer.fit(module, datamodule=data)
-    return _training_result(trainer)
+    trainer = build_trainer(
+        config, run_dir, extra_callbacks=extra_callbacks,
+        save_last=save_last, trainer_options=trainer_options,
+    )
+    _prepare_training_outputs(config, module, run_dir, trainer)
+    already_distributed = torch.distributed.is_initialized()
+    try:
+        trainer.fit(module, datamodule=data)
+        return _summarize_training_run(trainer, data)
+    except (KeyboardInterrupt, SIGTERMException, SystemExit) as error:
+        # Lightning can turn a KeyboardInterrupt inside fit into SystemExit.
+        if isinstance(error, SystemExit) and not trainer.checkpoint_callback.was_cancelled:
+            raise
+        summary = _summarize_training_run(trainer, data, status="cancelled")
+        raise TrainingCancelled(summary) from error
+    finally:
+        # A later queued run needs a fresh group once these workers exit.
+        if not already_distributed and torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()

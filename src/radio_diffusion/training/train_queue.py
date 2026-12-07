@@ -2,20 +2,28 @@
 
 import argparse
 from datetime import datetime
+import os
 from pathlib import Path
 import sys
 from time import monotonic
 import traceback
 
-from radio_diffusion.paths import load_env
+from radio_diffusion.paths import get_path, load_env
 
 load_env()
 
 from lightning.pytorch.utilities.rank_zero import rank_zero_only
 
-from radio_diffusion.load_config import load_config
+from radio_diffusion.load_config import ExperimentConfig, load_config
+from radio_diffusion.training.dashboards import ensure_mlflow_tracking_uri
 from radio_diffusion.training.preflight import run_config_preflight
+from radio_diffusion.training.storage import RunSummary, StorageManager
 from radio_diffusion.training.train import run_training
+
+
+_QUEUE_RUN_DIR_ENV = "RADIO_DIFFUSION_QUEUE_RUN_DIR"
+_QUEUE_RUN_INDEX_ENV = "RADIO_DIFFUSION_QUEUE_RUN_INDEX"
+_LIGHTNING_LAUNCH_ENV = ("LOCAL_RANK", "NODE_RANK", "WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT")
 
 
 def read_queue(queue_path: str | Path) -> list[Path]:
@@ -53,7 +61,41 @@ def log(message: str) -> None:
     print(f"[{timestamp}] {message}", flush=True)
 
 
-def _run_config(
+def _train_in_managed_directory(config: ExperimentConfig, index: int, record: dict[str, str]) -> None:
+    """Share the run directory with the workers and save the main process's summary."""
+    if rank_zero_only.rank != 0:
+        run_dir = Path(os.environ[_QUEUE_RUN_DIR_ENV])
+        run_training(config, run_dir=run_dir)
+        return
+
+    storage = StorageManager(get_path("OUTPUT_ROOT"))
+    run_dir = storage.create_training_run(config).resolve()
+    record["run_dir"] = str(run_dir)
+    queue_environment = {_QUEUE_RUN_DIR_ENV: str(run_dir), _QUEUE_RUN_INDEX_ENV: str(index)}
+    if config.tracking.enabled:
+        queue_environment["MLFLOW_TRACKING_URI"] = ensure_mlflow_tracking_uri()
+    # Lightning leaves launcher variables set when it starts its own workers.
+    previous_environment = {
+        name: os.environ.get(name) for name in (*queue_environment, *_LIGHTNING_LAUNCH_ENV)
+    }
+    os.environ.update(queue_environment)
+    try:
+        summary = run_training(config, run_dir=run_dir)
+    except Exception:
+        storage.write_run_summary(run_dir, RunSummary(status="failed"))
+        raise
+    finally:
+        for name, value in previous_environment.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+    storage.write_run_summary(run_dir, summary, config=config)
+    record["best_checkpoint"] = str(summary.best_checkpoint or "")
+    record["last_checkpoint"] = str(summary.last_checkpoint or "")
+
+
+def run_queued_experiment(
     config_path: Path, index: int, total: int, preflight: bool
 ) -> dict[str, str]:
     """Load and execute one config, retaining failures for the queue report."""
@@ -73,11 +115,6 @@ def _run_config(
     mode = "PREFLIGHT" if preflight else "START"
     log(f"[{index}/{total}] {mode} {config_path}")
 
-    def record_run_directory(run_dir: Path) -> None:
-        record["run_dir"] = str(run_dir)
-        record["best_checkpoint"] = str(run_dir / "checkpoints" / "best.ckpt")
-        record["last_checkpoint"] = str(run_dir / "checkpoints" / "last.ckpt")
-
     try:
         config = load_config(config_path)
         if preflight:
@@ -85,7 +122,7 @@ def _run_config(
             record["status"] = "preflight_passed" if report["success"] else "preflight_failed"
             record["error"] = report["error"] or ""
         else:
-            record.update(run_training(config, on_run_created=record_run_directory))
+            _train_in_managed_directory(config, index, record)
             record["status"] = "completed"
     except Exception as exc:
         record["status"] = "preflight_failed" if preflight else "failed"
@@ -149,8 +186,12 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     records = []
     total = len(args.config_paths)
+    # Lightning reruns the queue command in each worker. The workers inherit
+    # the active entry index and run directory so they can rejoin the right run.
+    worker_index = os.environ.get(_QUEUE_RUN_INDEX_ENV) if rank_zero_only.rank != 0 else None
     for index, config_path in enumerate(args.config_paths, start=1):
-        records.append(_run_config(config_path, index, total, args.preflight))
+        if worker_index is None or worker_index == str(index):
+            records.append(run_queued_experiment(config_path, index, total, args.preflight))
     return _print_queue_report(records, args.preflight)
 
 

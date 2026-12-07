@@ -1,6 +1,5 @@
 """Lightning module for training DDPM noise or clean-image predictors."""
 
-import os
 from typing import Any
 
 from radio_diffusion.paths import load_env
@@ -9,7 +8,7 @@ load_env()
 
 import torch
 from lightning.pytorch import LightningModule
-from lightning.pytorch.utilities.rank_zero import rank_zero_only, rank_zero_warn
+from lightning.pytorch.utilities.rank_zero import rank_zero_warn
 from torch import nn
 
 from radio_diffusion.diffusion.ddpm import GaussianDiffusion
@@ -42,7 +41,6 @@ class DDPMModule(LightningModule):
             raise ValueError("ssim_before_transform must be a boolean.")
 
         self.model = model
-        self._train_forward = self.model
         self._warned_ignored_conditioning = False
         self.diffusion = diffusion
         self.learning_rate = learning_rate
@@ -56,23 +54,6 @@ class DDPMModule(LightningModule):
         self.intensity_transform = ImageIntensityTransform(
             normalization if normalization is not None else NormalizationSettings()
         )
-
-    def setup(self, stage: str) -> None:
-        if stage == "fit":
-            if rank_zero_only.rank == 0:
-                print(
-                    "Compiling training model with TorchInductor "
-                    f"(TORCHINDUCTOR_COMPILE_THREADS={os.environ.get('TORCHINDUCTOR_COMPILE_THREADS', 'default')}).",
-                    flush=True,
-                )
-            object.__setattr__(self, "_train_forward", torch.compile(self.model))
-
-    # def forward(
-    #     self,
-    #     noisy_images: torch.Tensor,
-    #     timesteps: torch.Tensor,
-    # ) -> torch.Tensor:
-    #     return self.compiled_model(noisy_images, timesteps)
 
     def _shared_step(
         self,
@@ -112,9 +93,7 @@ class DDPMModule(LightningModule):
             conditioning = {"metadata": metadata}
             if getattr(self.model, "use_validity_masks", False):
                 conditioning["metadata_mask"] = metadata_mask
-            prediction = self._train_forward(
-                noisy_images, timesteps, **conditioning
-            )
+            prediction = self.model(noisy_images, timesteps, **conditioning)
         else:
             if metadata and not self._warned_ignored_conditioning:
                 rank_zero_warn(
@@ -122,7 +101,7 @@ class DDPMModule(LightningModule):
                     f"omitting metadata fields: {', '.join(metadata)}."
                 )
                 self._warned_ignored_conditioning = True
-            prediction = self._train_forward(noisy_images, timesteps)
+            prediction = self.model(noisy_images, timesteps)
         target = noise if self.diffusion.prediction_target == "noise" else images
         image_inputs = {}
         if self.loss_function.requires_images:

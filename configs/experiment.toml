@@ -28,6 +28,7 @@ enabled = true
 transform = "linear"
 bounds = "per_image"
 log_scale = 1.0
+inverse_out_of_bounds = "linear"
 
 [model]
 type = "conditioned_dit"
