@@ -15,7 +15,6 @@ initial exploration.
 
 These modules live under `src/radio_diffusion/`.
 [Notebooks](notebooks/) provide interactive exploration and saved-run review.
-The [structure plan](docs/structure-plan.md) describes the project boundaries.
 
 ## Setup
 
