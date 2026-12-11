@@ -39,97 +39,77 @@ python -m pip install -e .
 
 ## Training
 
-The training commands run from the repository root in the project environment.
-`OUTPUT_ROOT` sets the run output directory. MOJAVE preprocessing reads
-`MOJAVE_FITS_DIR` and `MOJAVE_UV_DIR` and saves crops under `MOJAVE_DATA_ROOT`.
-These paths can be set in `.env`.
+Run from the repo root in the project environment. Set `OUTPUT_ROOT`,
+`MOJAVE_FITS_DIR`, `MOJAVE_UV_DIR`, and `MOJAVE_DATA_ROOT` in `.env`.
 
 ### Training queue
 
-Each model run uses an experiment TOML, such as
-[`configs/experiment.toml`](configs/experiment.toml). `run.name` groups runs
-of the same model. The queue reads one TOML path per line, relative to the
-queue file, and trains one config at a time. `devices` in `[trainer]` can
-assign multiple GPUs to each run.
+Add one TOML path per line to `configs/train_queue.txt`, relative to `configs/`.
+The queue trains one config at a time. Set `devices` in `[trainer]` to use
+multiple GPUs per run. See [`configs/experiment.toml`](configs/experiment.toml).
 
 ```bash
 python -m radio_diffusion.training.train_queue configs/train_queue.txt
 ```
 
-`--preflight` runs one synthetic GPU training step per config and exits
-before dataset loading and MLflow tracking.
+Check one synthetic GPU training step per config before a full run.
 
-Run directories are created at
-`OUTPUT_ROOT/training/<run.name>/<image_size>/<run_id>/`. Each contains the
-TOML, run summary, model summary, and checkpoints. Periodic samples are saved
-when enabled. `best.ckpt` follows the lowest validation loss, and `last.ckpt`
-holds the most recent saved training state. CSV metrics are saved under `logs/`.
+```bash
+python -m radio_diffusion.training.train_queue configs/train_queue.txt --preflight
+```
 
 ### Optuna
 
-The fixed config, parameter choices, GPU pool, and checkpoint retention limit
-are defined in [`optuna_search.py`](src/radio_diffusion/training/optuna_search.py).
-By default, the search starts one worker per GPU in `SEARCH["gpus"]`.
-A single-worker search on visible GPU 0 can be started with this command.
+Start new trials for up to six hours with one worker per configured GPU.
+Edit `CONFIG`, `SEARCH_SPACE`, or `SEARCH["gpus"]` in
+[`optuna_search.py`](src/radio_diffusion/training/optuna_search.py).
+
+```bash
+python -m radio_diffusion.training.optuna_search --study dit-search --hours 6
+```
+
+Run up to two trials on GPU 0.
 
 ```bash
 python -m radio_diffusion.training.optuna_search --study dit-search --gpu 0 --trials 2
 ```
 
-`--trials` limits new trials per worker. `--hours` limits when new trials
-can start, and active trials can finish afterward. Repeat the launch with
-the same search settings and journal to continue the study.
-
-By default, the journal is at `OUTPUT_ROOT/optuna/optuna.journal`. Each study
-stores its trial configs and summaries under
-`OUTPUT_ROOT/optuna/<comparison_hash>/<study_id>/`. `best.toml` can be added
-to the training queue. `KEEP_BEST_N` sets how many Optuna checkpoints are
-kept per comparison group across studies.
+Repeat with the same search settings and journal to continue a study. Add the
+study’s `best.toml` to the queue to train the winning config.
 
 ## Dashboards
 
-Optuna requires MLflow. Manual training uses MLflow when tracking is enabled.
-The tracking extra installs the dependency.
+Install MLflow for Optuna or tracked queue runs.
 
 ```bash
 python -m pip install -e '.[tracking]'
 ```
+
+The queue starts MLflow when tracking is enabled in the run TOML. Optuna
+starts both dashboards automatically.
 
 ```toml
 [tracking]
 enabled = true
 ```
 
-The queue starts or reuses MLflow for tracking-enabled runs. An Optuna launch
-starts or reuses MLflow and Optuna Dashboard. `MLFLOW_TRACKING_URI` can point
-training at an existing tracking server.
-
-Both dashboards can also be started, checked, and stopped independently.
+Start the dashboards manually.
 
 ```bash
 python -m radio_diffusion.training.dashboards mlflow
 python -m radio_diffusion.training.dashboards optuna
+```
 
+Show the running URLs and SSH forwarding commands.
+
+```bash
 python -m radio_diffusion.training.dashboards mlflow --status
 python -m radio_diffusion.training.dashboards optuna --status
+```
 
+Stop the dashboards after training.
+
+```bash
 python -m radio_diffusion.training.dashboards mlflow --stop
 python -m radio_diffusion.training.dashboards optuna --stop
 ```
-
-The dashboards keep running after training. MLflow prefers port `5000` and
-Optuna Dashboard prefers `8080`. If the preferred port is occupied, the
-launcher picks a free port and prints its URL and SSH forwarding command.
-For a remote training host, the forwarding command runs on the machine with
-the browser.
-
-MLflow stores its SQLite database and uploaded artifacts in `outputs/mlflow/`
-by default. `MLFLOW_DATA_DIR` sets a different directory for training and
-dashboard commands. The dashboard command also accepts `--data-dir`.
-For an Optuna search using `--storage`, pass the same path to the dashboard
-with `--journal`.
-
-Manual runs and Optuna trials appear in separate MLflow experiments named
-`manual/<comparison_hash>` and `optuna/<comparison_hash>`. MLflow records
-metrics, TOMLs, and sample PNGs and JSON manifests. Checkpoints and sample
-tensors stay in the local run directories.

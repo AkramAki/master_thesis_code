@@ -63,12 +63,44 @@ def get_active_mlflow_experiment_id(client, experiment_name: str) -> str:
             experiment = client.get_experiment_by_name(experiment_name)
             if experiment is None:
                 raise
+    return _active_experiment_id(client, experiment)
+
+
+def _active_experiment_id(client, experiment) -> str:
+    """Return the ID or explain how to restore a deleted experiment."""
     if experiment.lifecycle_stage == "deleted":
         raise ValueError(
-            f"MLflow experiment {experiment_name!r} (ID {experiment.experiment_id}) is deleted. "
+            f"MLflow experiment {experiment.name!r} (ID {experiment.experiment_id}) is deleted. "
             f"Restore it on {client.tracking_uri} before launching again."
         )
     return experiment.experiment_id
+
+
+def get_optuna_mlflow_experiment(client, comparison_hash: str) -> tuple[str, str]:
+    """Resolve a comparison group and rename its experiment in place."""
+    from mlflow.entities import ViewType
+
+    matches = client.search_experiments(
+        view_type=ViewType.ALL,
+        filter_string=f"tags.comparison_hash = '{comparison_hash}' AND tags.`run.origin` = 'optuna'",
+        max_results=2,
+    )
+    if len(matches) > 1:
+        raise ValueError(f"Multiple MLflow experiments match Optuna comparison group {comparison_hash}.")
+    if matches:
+        experiment = matches[0]
+        experiment_id = _active_experiment_id(client, experiment)
+    else:
+        legacy_name = StorageManager.mlflow_experiment_name("optuna", comparison_hash)
+        experiment_id = get_active_mlflow_experiment_id(client, legacy_name)
+        client.set_experiment_tag(experiment_id, "comparison_hash", comparison_hash)
+        client.set_experiment_tag(experiment_id, "run.origin", "optuna")
+        experiment = client.get_experiment(experiment_id)
+
+    display_name = f"optuna/compare_group_{experiment_id.zfill(4)}"
+    if experiment.name != display_name:
+        client.rename_experiment(experiment_id, display_name)
+    return experiment_id, display_name
 
 
 class MLflowTrackingCallback(Callback):

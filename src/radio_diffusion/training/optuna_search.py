@@ -46,7 +46,11 @@ from radio_diffusion.load_config import ExperimentConfig, load_config
 from radio_diffusion.training.dashboards import ensure_mlflow_tracking_uri, optuna_dashboard_service
 from radio_diffusion.training.preflight import run_config_preflight
 from radio_diffusion.training.storage import RunSummary, StorageManager
-from radio_diffusion.training.tracking import MLflowTrackingCallback, get_active_mlflow_experiment_id
+from radio_diffusion.training.tracking import (
+    MLflowTrackingCallback,
+    get_active_mlflow_experiment_id,
+    get_optuna_mlflow_experiment,
+)
 from radio_diffusion.training.train import (
     TrainingCancelled,
     _config_values,
@@ -381,8 +385,9 @@ def save_trial_config(
 def start_mlflow_run(trial, args: argparse.Namespace):
     """Give every tested model a run, including models rejected by preflight."""
     client = MlflowClient(tracking_uri=args.tracking_uri)
+    study_number = trial.study._study_id + 1
     run = client.create_run(
-        args.experiment_id, run_name=f"{args.study}/{trial.study.study_name}/trial_{trial.number:05d}",
+        args.experiment_id, run_name=f"optuna_study_{study_number:04d}/trial_{trial.number:05d}",
         tags={
             "optuna.study": args.study, "optuna.trial": str(trial.number),
             "optuna.study_id": trial.study.study_name, "run.origin": "optuna",
@@ -612,9 +617,15 @@ def main() -> int:
     storage = StorageManager(args.output.parent, optuna_root=args.output)
     comparison_hash = get_dataset_comparison_hash(config, storage)
     args.tracking_uri = ensure_mlflow_tracking_uri()
-    args.experiment = args.experiment or storage.mlflow_experiment_name("optuna", comparison_hash)
     client = MlflowClient(tracking_uri=args.tracking_uri)
-    args.experiment_id = get_active_mlflow_experiment_id(client, args.experiment)
+    if args.experiment:
+        args.experiment_id = get_active_mlflow_experiment_id(client, args.experiment)
+    else:
+        args.output.mkdir(parents=True, exist_ok=True)
+        # Keep lookup, creation, and rename together for launchers sharing this output root.
+        with (args.output / ".mlflow-experiments.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            args.experiment_id, args.experiment = get_optuna_mlflow_experiment(client, comparison_hash)
     study = create_study(args, comparison_hash)
     if _OPTUNA_WORKER_ENV not in os.environ:
         optuna_dashboard_service(args.storage).start()
