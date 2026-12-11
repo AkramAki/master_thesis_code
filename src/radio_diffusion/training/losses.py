@@ -8,7 +8,7 @@ from torchmetrics.functional.image import structural_similarity_index_measure
 
 # Pytorch supported losses
 _REGRESSION_LOSS_NAMES = ("MSELoss", "L1Loss", "SmoothL1Loss", "HuberLoss")
-_LOSS_NAMES = (*_REGRESSION_LOSS_NAMES, "SSIMLoss")
+_LOSS_NAMES = (*_REGRESSION_LOSS_NAMES, "SSIMLoss", "WeightedMSELoss")
 
 
 class SSIMLoss(nn.Module):
@@ -71,6 +71,49 @@ class SSIMLoss(nn.Module):
             return (1 - scores).mean()
 
 
+class WeightedMSELoss(nn.Module):
+    """Average squared clean-image errors with one weight per image."""
+
+    def forward(
+        self,
+        prediction: torch.Tensor,
+        target: torch.Tensor,
+        sample_weights: torch.Tensor,
+        *,
+        residual: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Optionally use an equivalent, numerically stable prediction error."""
+        for image in (target, residual):
+            if image is not None and (
+                image.shape != prediction.shape
+                or image.device != prediction.device
+                or not image.is_floating_point()
+            ):
+                raise ValueError("WeightedMSELoss requires matching floating-point images.")
+        if prediction.ndim != 4 or prediction.numel() == 0 or not prediction.is_floating_point():
+            raise ValueError("WeightedMSELoss requires nonempty images shaped [B, C, H, W].")
+        if (
+            sample_weights.shape != (len(prediction),)
+            or sample_weights.device != prediction.device
+            or not sample_weights.is_floating_point()
+            or not torch.isfinite(sample_weights).all()
+            or (sample_weights < 0).any()
+        ):
+            raise ValueError("sample_weights must contain finite nonnegative weights shaped [B].")
+
+        dtype = (
+            torch.float64
+            if torch.float64 in (prediction.dtype, target.dtype, sample_weights.dtype)
+            or (residual is not None and residual.dtype == torch.float64)
+            else torch.float32
+        )
+        with torch.autocast(device_type=prediction.device.type, enabled=False):
+            if residual is None:
+                residual = prediction.to(dtype=dtype) - target.to(dtype=dtype)
+            weights = sample_weights.to(dtype=dtype).sqrt().view(-1, 1, 1, 1)
+            return (residual.to(dtype=dtype) * weights).square().mean()
+
+
 class WeightedLoss(nn.Module):
     """Combine regression and image losses with weights summing to one."""
 
@@ -102,13 +145,15 @@ class WeightedLoss(nn.Module):
             raise ValueError("loss.loss must not contain duplicate loss names.")
 
         losses = []
+        image_losses = {"SSIMLoss": SSIMLoss, "WeightedMSELoss": WeightedMSELoss}
         for name in loss_names:
             if name not in _LOSS_NAMES:
                 raise ValueError(
                     f"Unknown or unsupported loss {name!r}. "
                     f"Expected one of: {', '.join(_LOSS_NAMES)}."
                 )
-            losses.append(SSIMLoss() if name == "SSIMLoss" else getattr(nn, name)())
+            loss_type = image_losses[name] if name in image_losses else getattr(nn, name)
+            losses.append(loss_type())
 
         self.loss_names = tuple(loss_names)
         self.weights = tuple(float(weight) for weight in weights)
@@ -117,7 +162,15 @@ class WeightedLoss(nn.Module):
     @property
     def requires_images(self) -> bool:
         """Whether computing the selected losses requires a clean-image pair."""
+        return self.requires_ssim or self.requires_sample_weights
+
+    @property
+    def requires_ssim(self) -> bool:
         return "SSIMLoss" in self.loss_names
+
+    @property
+    def requires_sample_weights(self) -> bool:
+        return "WeightedMSELoss" in self.loss_names
 
     def compute(
         self,
@@ -127,21 +180,33 @@ class WeightedLoss(nn.Module):
         image_prediction: torch.Tensor | None = None,
         image_target: torch.Tensor | None = None,
         ssim_data_range: float | torch.Tensor | None = None,
+        ssim_images: tuple[torch.Tensor, torch.Tensor] | None = None,
+        sample_weights: torch.Tensor | None = None,
+        image_residual: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        """Return the weighted total and unweighted terms for logging."""
-        if self.requires_images and (
-            image_prediction is None or image_target is None or ssim_data_range is None
+        """Return the total and individual terms before the configured mix weights."""
+        if ssim_images is None:
+            ssim_images = (image_prediction, image_target)
+        if self.requires_ssim and (
+            ssim_images[0] is None or ssim_images[1] is None or ssim_data_range is None
         ):
             raise ValueError(
                 "SSIMLoss requires image_prediction, image_target, and ssim_data_range."
             )
+        if self.requires_sample_weights and (
+            image_prediction is None or image_target is None or sample_weights is None
+        ):
+            raise ValueError(
+                "WeightedMSELoss requires image_prediction, image_target, and sample_weights."
+            )
         terms = {}
         for name, loss in zip(self.loss_names, self.losses):
-            terms[name] = (
-                loss(image_prediction, image_target, ssim_data_range)
-                if name == "SSIMLoss"
-                else loss(prediction, target)
-            )
+            if name == "SSIMLoss":
+                terms[name] = loss(*ssim_images, ssim_data_range)
+            elif name == "WeightedMSELoss":
+                terms[name] = loss(image_prediction, image_target, sample_weights, residual=image_residual)
+            else:
+                terms[name] = loss(prediction, target)
         total = sum(
             weight * terms[name]
             for name, weight in zip(self.loss_names, self.weights)
@@ -156,6 +221,9 @@ class WeightedLoss(nn.Module):
         image_prediction: torch.Tensor | None = None,
         image_target: torch.Tensor | None = None,
         ssim_data_range: float | torch.Tensor | None = None,
+        ssim_images: tuple[torch.Tensor, torch.Tensor] | None = None,
+        sample_weights: torch.Tensor | None = None,
+        image_residual: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Return the weighted scalar loss."""
         return self.compute(
@@ -164,4 +232,7 @@ class WeightedLoss(nn.Module):
             image_prediction=image_prediction,
             image_target=image_target,
             ssim_data_range=ssim_data_range,
+            ssim_images=ssim_images,
+            sample_weights=sample_weights,
+            image_residual=image_residual,
         )[0]

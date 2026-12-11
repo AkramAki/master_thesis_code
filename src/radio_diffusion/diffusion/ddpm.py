@@ -1,5 +1,6 @@
 """Gaussian forward diffusion and sampling for denoising diffusion models."""
 
+import math
 from typing import Callable, Literal
 
 import torch
@@ -21,6 +22,7 @@ class GaussianDiffusion(nn.Module):
         beta_end: Last variance in the default linear schedule.
         betas: Optional custom one-dimensional variance schedule.
         prediction_target: Whether model outputs represent noise or clean images.
+        sigma_data: Data scale used when weighting a clean-image loss by noise level.
     """
 
     def __init__(
@@ -31,11 +33,15 @@ class GaussianDiffusion(nn.Module):
         betas: torch.Tensor | None = None,
         *,
         prediction_target: Literal["noise", "image"] = "noise",
+        sigma_data: float = 0.5,
     ) -> None:
         super().__init__()
         if prediction_target not in ("noise", "image"):
             raise ValueError("prediction_target must be 'noise' or 'image'.")
+        if not math.isfinite(sigma_data) or sigma_data <= 0:
+            raise ValueError("sigma_data must be finite and positive.")
         self.prediction_target = prediction_target
+        self.sigma_data = sigma_data
         if betas is None:
             if num_steps < 1:
                 raise ValueError("num_steps must be positive.")
@@ -91,6 +97,16 @@ class GaussianDiffusion(nn.Module):
     def num_steps(self) -> int:
         """Return the number of steps in the noise schedule."""
         return self.betas.numel()
+
+    def effective_sigmas(self, timesteps: torch.Tensor) -> torch.Tensor:
+        """Return noise standard deviations after factoring out the signal scale."""
+        if timesteps.ndim != 1 or timesteps.dtype != torch.long:
+            raise ValueError("timesteps must be a one-dimensional torch.long tensor.")
+        if ((timesteps < 0) | (timesteps >= self.num_steps)).any():
+            raise ValueError("timesteps must be between 0 and num_steps - 1.")
+        indices = timesteps.to(self.betas.device)
+        sigmas = self.sqrt_one_minus_alphas_cumprod[indices] / self.sqrt_alphas_cumprod[indices]
+        return sigmas.to(timesteps.device)
 
     def add_noise(
         self,

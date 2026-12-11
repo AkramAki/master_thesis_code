@@ -10,7 +10,7 @@ from shutil import copy2
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
-from radio_diffusion.load_config import ExperimentConfig, NormalizationSettings, load_config
+from radio_diffusion.load_config import EDMSettings, ExperimentConfig, NormalizationSettings, load_config
 
 # Only needed when calling LoadModel so import it only there
 # Keep this for type checking
@@ -96,10 +96,22 @@ class StorageManager:
 
     @staticmethod
     def comparison_hash(config: ExperimentConfig, *, data_hash: str) -> str:
-        """Group scores by dataset, split, normalization, loss and prediction target."""
+        """Group scores by dataset, split, normalization, loss, target, and validation noise."""
         data = config.data
         normalization = asdict(data.normalization)
         normalization["log_scale"] = float(data.normalization.log_scale)
+        diffusion = config.diffusion
+        validation_noise: dict[str, Any] = {"type": diffusion.type}
+        if isinstance(diffusion, EDMSettings):
+            validation_noise.update(p_mean=float(diffusion.p_mean), p_std=float(diffusion.p_std))
+        else:
+            validation_noise.update(
+                num_steps=diffusion.num_steps,
+                beta_start=float(diffusion.beta_start),
+                beta_end=float(diffusion.beta_end),
+            )
+        if "WeightedMSELoss" in config.loss.loss:
+            validation_noise["sigma_data"] = float(diffusion.sigma_data)
         return _create_hash_from_settings({
             "data_hash": data_hash,
             "split": [data.seed, float(data.val_fraction), float(data.test_fraction)],
@@ -107,6 +119,7 @@ class StorageManager:
             "loss": list(zip(config.loss.loss, map(float, config.loss.weights))),
             "ssim_before_transform": bool(config.loss.ssim_before_transform),
             "prediction_target": config.model.prediction_target,
+            "validation_noise": validation_noise,
         })[:16]
 
     @classmethod

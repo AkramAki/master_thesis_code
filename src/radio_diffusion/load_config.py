@@ -355,18 +355,52 @@ class ConditionedDiTSettings(DiTSettings):
 
 @dataclass
 class DiffusionSettings:
-    """Number of diffusion steps and the linear noise schedule."""
+    """DDPM's linear noise schedule and the data scale for noise weighting."""
 
     num_steps: int = 1000
     beta_start: float = 1e-4
     beta_end: float = 0.02
+    type: Literal["ddpm"] = "ddpm"
+    sigma_data: float = 0.5
 
     def __post_init__(self) -> None:
+        if self.type != "ddpm":
+            raise ValueError("DDPM settings require diffusion.type = 'ddpm'.")
         _check_int(self.num_steps, "diffusion.num_steps", 1)
         _check_number(self.beta_start, "diffusion.beta_start")
         _check_number(self.beta_end, "diffusion.beta_end")
+        _check_number(self.sigma_data, "diffusion.sigma_data")
         if not 0 < self.beta_start <= self.beta_end < 1:
             raise ValueError("The schedule requires 0 < beta_start <= beta_end < 1.")
+        if self.sigma_data == 0:
+            raise ValueError("diffusion.sigma_data must be positive.")
+
+
+@dataclass
+class EDMSettings:
+    """Continuous training noise, preconditioning, and Heun sampling settings."""
+
+    type: Literal["edm"] = "edm"
+    sigma_data: float = 0.5
+    p_mean: float = -2.5
+    p_std: float = 1.8
+    num_steps: int = 25
+    sigma_min: float = 0.002
+    sigma_max: float = 80.0
+    rho: float = 7.0
+
+    def __post_init__(self) -> None:
+        if self.type != "edm":
+            raise ValueError("EDM settings require diffusion.type = 'edm'.")
+        _check_int(self.num_steps, "diffusion.num_steps", 2)
+        _check_number(self.p_mean, "diffusion.p_mean", -math.inf)
+        for field in ("sigma_data", "p_std", "sigma_min", "sigma_max", "rho"):
+            value = getattr(self, field)
+            _check_number(value, f"diffusion.{field}")
+            if value == 0:
+                raise ValueError(f"diffusion.{field} must be positive.")
+        if self.sigma_min >= self.sigma_max:
+            raise ValueError("diffusion.sigma_min must be smaller than diffusion.sigma_max.")
 
 
 @dataclass
@@ -382,7 +416,7 @@ class LossSettings:
         _check_type(self.weights, list, "loss.weights")
         if not self.loss or len(self.loss) != len(self.weights):
             raise ValueError("loss.weights must have one weight per loss in loss.loss.")
-        supported = ("MSELoss", "L1Loss", "SmoothL1Loss", "HuberLoss", "SSIMLoss")
+        supported = ("MSELoss", "L1Loss", "SmoothL1Loss", "HuberLoss", "SSIMLoss", "WeightedMSELoss")
         for name in self.loss:
             _check_text(name, "loss.loss")
             if name not in supported:
@@ -506,7 +540,7 @@ class ExperimentConfig:
     run: RunSettings
     model: UNetSettings | DiTSettings | ConditionedDiTSettings
     data: DataSettings
-    diffusion: DiffusionSettings
+    diffusion: DiffusionSettings | EDMSettings
     optimizer: OptimizerSettings
     source_path: Path
     trainer: TrainerSettings = field(default_factory=TrainerSettings)
@@ -517,13 +551,15 @@ class ExperimentConfig:
     def __post_init__(self) -> None:
         section_types = {
             "run": RunSettings, "model": (UNetSettings, DiTSettings),
-            "data": DataSettings, "diffusion": DiffusionSettings,
+            "data": DataSettings, "diffusion": (DiffusionSettings, EDMSettings),
             "optimizer": OptimizerSettings, "trainer": TrainerSettings,
             "loss": LossSettings, "samples": SamplesSettings, "tracking": TrackingSettings,
         }
         for name, expected in section_types.items():
             _check_type(getattr(self, name), expected, name)
         _check_type(self.source_path, Path, "source_path")
+        if isinstance(self.diffusion, EDMSettings) and self.model.prediction_target != "image":
+            raise ValueError("EDM requires model.prediction_target = 'image'.")
         if self.data.seed is None:
             self.data.seed = self.run.seed
         if self.samples.seed is None:
@@ -639,9 +675,18 @@ class ExperimentConfig:
         }
         if model_type not in models:
             raise ValueError(f"Unsupported model type: {model_type!r}.")
+        _check_type(values["diffusion"], dict, "diffusion")
+        diffusion_type = values["diffusion"].get("type", "ddpm")
+        _check_text(diffusion_type, "diffusion.type")
+        diffusions = {"ddpm": DiffusionSettings, "edm": EDMSettings}
+        if diffusion_type not in diffusions:
+            raise ValueError(f"Unsupported diffusion type: {diffusion_type!r}.")
+        model_values = dict(values["model"])
+        if diffusion_type == "edm":
+            model_values.setdefault("prediction_target", "image")
         sections = {
-            "run": RunSettings, "model": models[model_type], "data": DataSettings,
-            "diffusion": DiffusionSettings, "optimizer": OptimizerSettings,
+            "run": RunSettings, "data": DataSettings,
+            "diffusion": diffusions[diffusion_type], "optimizer": OptimizerSettings,
             "trainer": TrainerSettings, "loss": LossSettings,
             "samples": SamplesSettings, "tracking": TrackingSettings,
         }
@@ -649,6 +694,7 @@ class ExperimentConfig:
             name: _build_settings(settings_class, values.get(name, {}), name)
             for name, settings_class in sections.items()
         }
+        settings["model"] = _build_settings(models[model_type], model_values, "model")
         return cls(**settings, source_path=source_path)
 
 

@@ -1,12 +1,12 @@
 """Search model settings and retain the best checkpoints of each comparison group.
 
 Run from the repository root in the project environment:
-    python -m radio_diffusion.training.optuna_search --study dit-search --hours 72
-    python -m radio_diffusion.training.optuna_search --study dit-search --preflight
+    python -m radio_diffusion.training.optuna_search --hours 168 --preflight
 
 The launch prints addresses and SSH forwarding commands for MLflow and Optuna Dashboard.
 
-Edit CONFIG, SEARCH_SPACE, CONDITIONING_CHOICES, SAMPLER, and PRUNER below.
+Edit STUDIES to select the model and diffusion combinations to run. Each pair
+gets its own Optuna study. Edit CONFIG['loss'] to start studies with a new loss.
 Each trial is an MLflow run. Trial TOMLs and sample grids are saved under
 OUTPUT_ROOT/optuna/<comparison_hash>/<study_id>/ and uploaded to MLflow.
 The study ID comes from the prepared dataset, comparison settings, and search
@@ -17,6 +17,7 @@ many trial checkpoints to retain per comparison group. Study history persists.
 """
 
 import argparse
+from collections import deque
 from copy import deepcopy
 import fcntl
 import gc
@@ -60,10 +61,17 @@ from radio_diffusion.training.train import (
 )
 
 
-# Fixed settings, with the same sections as an experiment TOML. A setting in
-# SEARCH_SPACE replaces its CONFIG value. Removing it from SEARCH_SPACE fixes it.
+# Studies to run, given as (diffusion, model).
+STUDIES = [
+    ("edm", "conditioned_unet"),
+    ("edm", "conditioned_dit"),
+    ("ddpm", "conditioned_unet"),
+    ("ddpm", "conditioned_dit"),
+]
+
+# Shared settings for every study.
 CONFIG = {
-    "run": {"name": "optuna", "seed": 42},
+    "run": {"seed": 42},
     "tracking": {"enabled": True},
     "trainer": {
         "max_epochs": 200,
@@ -89,14 +97,9 @@ CONFIG = {
         },
     },
     "model": {
-        "type": "conditioned_dit",
         "in_channels": 1,
         "out_channels": 1,
-        "patch_size": 16,
-        "hidden_size": 780,
-        "depth": 20,
-        "num_heads": 10,
-        "mlp_ratio": 4.0,
+        "prediction_target": "image",
         "conditioning_params": [
             "jet_pa_deg", "jet_radial_extent_mas",
             "peak_brightness_jy_per_beam",
@@ -104,8 +107,7 @@ CONFIG = {
         ],
         "conditioning_settings": {"use_validity_masks": True},
     },
-    "diffusion": {"num_steps": 1000, "beta_start": 0.0001, "beta_end": 0.02},
-    "loss": {"loss": ["MSELoss"], "weights": [1.0]},
+    "loss": {"loss": ["WeightedMSELoss"], "weights": [1.0]},
     "optimizer": {
         "type": "AdamW",
         "learning_rate": 0.0001,
@@ -116,44 +118,65 @@ CONFIG = {
     },
     "samples": {
         "enabled": True,
-        "num_samples": 4,
+        "num_samples": 16,
         "every_n_epochs": 25,
         "seed": 42,
-        "nrow": 2,
+        "nrow": 4,
         "save_final_grid": True,
-        "save_denoising_grids": False,
+        "save_overlay_grid": True,
+        "save_denoising_grids": True,
         "conditioning": {"mode": "auto"},
     },
 }
 
-# Each key is a dotted CONFIG path; each list contains candidate values.
-# Add another scalar setting, e.g. "optimizer.learning_rate": [0.0001, 0.0003].
-# Keep the dataset and evaluation settings fixed in CONFIG for each study.
-# Widths must divide by heads; patch sizes must divide both image dimensions.
-# These example ranges have not been checked against the server's GPU memory.
-SEARCH_SPACE = {
-    "model.patch_size": [8, 16, 32],
-    "model.hidden_size": [512, 768, 1024],
-    "model.depth": [8, 12, 16],
-    "model.mlp_ratio": [2.0, 4.0],
-    "model.num_heads": [4, 8, 16],
+# Fixed diffusion settings.
+DIFFUSION_SETTINGS = {
+    "ddpm": {"num_steps": 1000, "beta_start": 1e-4, "beta_end": 0.02, "sigma_data": 0.5},
+    "edm": {
+        "sigma_data": 0.5,
+        "p_mean": -2.5,
+        "p_std": 1.8,
+        "num_steps": 25,
+        "sigma_min": 0.002,
+        "sigma_max": 80.0,
+        "rho": 7.0,
+    },
 }
 
-# Named combinations are one additional categorical parameter. Use {} to keep
-# CONFIG's conditioning fixed. Per-image normalization requires both scale fields.
-CONDITIONING_CHOICES = {
-    "pixel_scale": [
-        "cropped_image_pixel_minimum", "cropped_image_pixel_maximum",
-    ],
-    "jet": [
-        "jet_pa_deg", "jet_radial_extent_mas",
-        "cropped_image_pixel_minimum", "cropped_image_pixel_maximum",
-    ],
-    "jet_and_peak": [
-        "jet_pa_deg", "jet_radial_extent_mas",
-        "peak_brightness_jy_per_beam",
-        "cropped_image_pixel_minimum", "cropped_image_pixel_maximum",
-    ],
+# Search ranges by architecture. Named choices set several model fields together.
+MODEL_SEARCH_SPACES = {
+    "conditioned_unet": {
+        "model.blocks_per_level": [1, 2, 3, 4],
+        "model.time_embedding_dim": [64, 128, 256, 512],
+        "model.num_groups": [4, 8, 16],
+        "width_profile": {
+            "compact": {"channels": [32, 64, 96, 128]},
+            "medium": {"channels": [48, 96, 144, 192]},
+            "wide": {"channels": [64, 128, 192, 256]},
+            "large": {"channels": [96, 192, 320, 512]},
+            "extra_wide": {"channels": [128, 256, 384, 640]},
+            "five_levels": {"channels": [96, 192, 256, 384, 512]},
+        },
+        "attention_profile": {
+            "none": {"attention_levels": []},
+            "low_resolution_4_heads": {"attention_levels": [3], "attention_heads": 4},
+            "low_resolution_8_heads": {"attention_levels": [3], "attention_heads": 8},
+            "low_resolution_16_heads": {"attention_levels": [3], "attention_heads": 16},
+            "two_levels_8_heads": {"attention_levels": [2, 3], "attention_heads": 8},
+        },
+    },
+    "conditioned_dit": {
+        "model.patch_size": [8, 16, 32],
+        "model.hidden_size": [512, 768, 1024],
+        "model.depth": [8, 12, 16],
+        "model.mlp_ratio": [2.0, 4.0],
+        "model.num_heads": [4, 8, 16],
+    },
+}
+
+OPTIMIZER_SEARCH_SPACE = {
+    "optimizer.learning_rate": [3e-6, 1e-5, 3e-5, 1e-4, 3e-4, 1e-3],
+    "optimizer.weight_decay": [0.0, 1e-4, 1e-3, 1e-2, 0.05],
 }
 
 # TPE learns from previous trials; random samples independently; grid tries all
@@ -168,7 +191,7 @@ PRUNER = {
 }
 
 SEARCH = {
-    "study": "dit-search", "hours": 72, "storage": "optuna.journal",
+    "hours": 72, "storage": "optuna.journal",
     "gpus": [1, 2, 3],
     "output_dir": "optuna", "preflight": False,
 }
@@ -178,19 +201,19 @@ _OPTUNA_WORKER_ENV = "RADIO_DIFFUSION_OPTUNA_WORKER"
 
 
 def parse_args() -> argparse.Namespace:
-    """Read search controls; experiment settings stay in CONFIG."""
+    """Read controls for the studies defined in this file."""
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--study", default=SEARCH["study"], help="Search label used for tracking.")
+    parser.add_argument("--study", help="Prefix for the study labels used in tracking.")
     parser.add_argument("--experiment", help="Override the default MLflow experiment for this comparison group.")
     parser.add_argument("--storage", type=Path, help="Journal path; defaults to optuna.journal under --output.")
     parser.add_argument("--gpu", type=int, help="Run one worker on this visible GPU index.")
     parser.add_argument("--output", type=Path, help="Output directory; defaults to OUTPUT_ROOT/optuna.")
     parser.add_argument(
-        "--hours", type=float, default=SEARCH["hours"], help="Search budget per launch (default: 72).",
+        "--hours", type=float, default=SEARCH["hours"], help="Shared time budget for all studies.",
     )
-    parser.add_argument("--trials", type=int, help="Optional trial limit per worker per launch.")
+    parser.add_argument("--trials", type=int, help="Optional trial limit across studies per worker.")
     parser.add_argument("--epochs", type=int, default=CONFIG["trainer"]["max_epochs"])
     parser.add_argument("--sample-every", type=int, default=CONFIG["samples"]["every_n_epochs"])
     parser.add_argument("--sampler", choices=("tpe", "random", "grid"), default=SAMPLER["name"])
@@ -216,32 +239,58 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
-def collect_search_parameter_choices() -> dict[str, list]:
+def study_arguments(args: argparse.Namespace) -> list[argparse.Namespace]:
+    """Build the worker settings for each enabled model and diffusion pair."""
+    if not STUDIES or len(set(STUDIES)) != len(STUDIES):
+        raise ValueError("STUDIES must contain at least one pair with no duplicates.")
+    settings = []
+    for diffusion_type, model_type in STUDIES:
+        if diffusion_type not in DIFFUSION_SETTINGS or model_type not in MODEL_SEARCH_SPACES:
+            raise ValueError(f"Unknown diffusion or model in STUDIES: {(diffusion_type, model_type)!r}.")
+        label = f"{diffusion_type}-{model_type.replace('_', '-')}"
+        if args.study:
+            label = f"{args.study}-{label}"
+        settings.append(argparse.Namespace(**{
+            **vars(args), "diffusion_type": diffusion_type, "model_type": model_type, "study": label,
+        }))
+    return settings
+
+
+def collect_search_parameter_choices(model_type: str) -> dict[str, list]:
     """Return the allowed values for each parameter Optuna can choose."""
-    choices = deepcopy(SEARCH_SPACE)
-    if "model.type" in choices:
-        raise ValueError("Keep model.type fixed in CONFIG.")
-    managed = {"trainer.max_epochs", "samples.every_n_epochs", "tracking.study"}
-    if managed.intersection(choices):
-        raise ValueError("Set epochs, sample frequency, and study through CONFIG/CLI, not SEARCH_SPACE.")
-    if CONDITIONING_CHOICES:
-        if CONFIG["model"]["type"] != "conditioned_dit":
-            raise ValueError("Set CONDITIONING_CHOICES = {} for an unconditioned model.")
-        if "model.conditioning_params" in choices:
-            raise ValueError("Define conditioning combinations in CONDITIONING_CHOICES.")
-        choices["conditioning"] = list(CONDITIONING_CHOICES)
+    options = {**MODEL_SEARCH_SPACES[model_type], **OPTIMIZER_SEARCH_SPACE}
+    fixed = {"model.type", "diffusion.type", "trainer.max_epochs", "samples.every_n_epochs", "tracking.study"}
+    if fixed.intersection(options):
+        raise ValueError("Set the model, diffusion, epochs, sample frequency and study outside the search space.")
+    choices = {
+        name: list(values) if isinstance(values, dict) else values
+        for name, values in options.items()
+    }
     if not choices or any(not isinstance(items, list) or not items for items in choices.values()):
         raise ValueError("Define at least one search parameter with a nonempty candidate list.")
     return choices
 
 
+def base_config(args: argparse.Namespace) -> dict:
+    """Combine the shared settings with one fixed model and diffusion method."""
+    values = deepcopy(CONFIG)
+    values["run"]["name"] = f"{args.diffusion_type}_{args.model_type}"
+    values["model"]["type"] = args.model_type
+    values["diffusion"] = {**DIFFUSION_SETTINGS[args.diffusion_type], "type": args.diffusion_type}
+    values["trainer"]["max_epochs"] = args.epochs
+    values["samples"]["every_n_epochs"] = args.sample_every
+    return values
+
+
 def build_config_from_trial_suggestions(trial, args: argparse.Namespace) -> ExperimentConfig:
     """Ask Optuna for trial values and apply them to a copy of the base config."""
-    values = deepcopy(CONFIG)
-    for path, choices in collect_search_parameter_choices().items():
+    values = base_config(args)
+    model_options = MODEL_SEARCH_SPACES[args.model_type]
+    for path, choices in collect_search_parameter_choices(args.model_type).items():
         selected = trial.suggest_categorical(path, choices)
-        if path == "conditioning":
-            values["model"]["conditioning_params"] = list(CONDITIONING_CHOICES[selected])
+        profiles = model_options.get(path)
+        if isinstance(profiles, dict):
+            values["model"].update(deepcopy(profiles[selected]))
             continue
         *parents, key = path.split(".")
         section = values
@@ -249,17 +298,15 @@ def build_config_from_trial_suggestions(trial, args: argparse.Namespace) -> Expe
             section = section.setdefault(parent, {})
         section[key] = selected
     values["run"]["name"] += f"_trial_{trial.number:05d}"
-    values["trainer"]["max_epochs"] = args.epochs
     if getattr(args, "gpu", None) is not None:
         values["trainer"]["devices"] = [args.gpu]
     values["tracking"]["study"] = args.study
-    values["samples"]["every_n_epochs"] = args.sample_every
     return ExperimentConfig.from_dict(values, Path(__file__).resolve())
 
 
 def validate_search(args: argparse.Namespace) -> ExperimentConfig:
     """Check that all candidate configs are valid and can share one study."""
-    choices = collect_search_parameter_choices()
+    choices = collect_search_parameter_choices(args.model_type)
     study_comparison_settings = None
     for candidate in product(*choices.values()):
         parameters = dict(zip(choices, candidate))
@@ -282,7 +329,7 @@ def validate_search(args: argparse.Namespace) -> ExperimentConfig:
             study_comparison_settings = candidate_comparison_settings
         elif candidate_comparison_settings != study_comparison_settings:
             raise ValueError(
-                "Keep the dataset, split, normalization, loss and prediction target fixed within a study."
+                "Keep data, validation noise, loss and prediction target fixed within a study."
             )
     _get_tracking_uri(config)
     if args.preflight and not torch.cuda.is_available():
@@ -299,7 +346,8 @@ def make_sampler(args: argparse.Namespace):
         )
     if args.sampler == "random":
         return optuna.samplers.RandomSampler(seed=seed)
-    return optuna.samplers.GridSampler(collect_search_parameter_choices(), seed=SAMPLER["seed"])
+    choices = collect_search_parameter_choices(args.model_type)
+    return optuna.samplers.GridSampler(choices, seed=SAMPLER["seed"])
 
 
 def make_pruner(args: argparse.Namespace):
@@ -317,27 +365,15 @@ def make_pruner(args: argparse.Namespace):
 
 def get_search_settings(args: argparse.Namespace) -> dict:
     """Return the settings recorded in the journal and used to identify a study."""
-    config = deepcopy(CONFIG)
+    config = base_config(args)
     config["trainer"].pop("devices", None)
-    config["trainer"]["max_epochs"] = args.epochs
-    config["samples"]["every_n_epochs"] = args.sample_every
     return {
-        "config": config, "search_space": SEARCH_SPACE,
-        "conditioning": CONDITIONING_CHOICES,
+        "config": config,
+        "search_space": {**MODEL_SEARCH_SPACES[args.model_type], **OPTIMIZER_SEARCH_SPACE},
         "sampler": {**SAMPLER, "name": args.sampler},
         "pruner": {**PRUNER, "name": args.pruner, "min_epochs": args.prune_after},
         "preflight": args.preflight,
     }
-
-
-def get_dataset_comparison_hash(config: ExperimentConfig, storage: StorageManager) -> str:
-    """Prepare or reuse the training dataset and return its comparison hash."""
-    data = build_data_module(config)
-    data.prepare_data()
-    comparison_hash = storage.comparison_hash_for_dataset(config, data.data_dir)
-    if comparison_hash is None:
-        raise ValueError(f"Expected a completed dataset summary with sample checksums in {data.data_dir}.")
-    return comparison_hash
 
 
 def create_study(args: argparse.Namespace, comparison_hash: str) -> optuna.Study:
@@ -356,6 +392,7 @@ def create_study(args: argparse.Namespace, comparison_hash: str) -> optuna.Study
     if previous is None:
         study.set_user_attr("search_settings", settings)
         study.set_user_attr("comparison_hash", comparison_hash)
+        study.set_user_attr("label", args.study)
     return study
 
 
@@ -548,14 +585,30 @@ def after_trial(study, trial) -> None:
     cleanup_memory()
 
 
-def optimize_worker(study, args: argparse.Namespace, storage: StorageManager) -> None:
-    """Run sequential trials on one GPU, sharing study history with the others."""
-    print(f"Worker GPU: {args.gpu}; study: {study.study_name}", flush=True)
-    study.optimize(
-        lambda trial: objective(trial, args, storage), n_trials=args.trials,
-        timeout=args.hours * 3600, n_jobs=1, gc_after_trial=True,
-        catch=(torch.cuda.OutOfMemoryError, FloatingPointError), callbacks=[after_trial],
-    )
+def optimize_worker(
+    studies: list[tuple[optuna.Study, argparse.Namespace]], args: argparse.Namespace, storage: StorageManager,
+) -> None:
+    """Rotate through studies on one device within a shared time and trial budget."""
+    pending = deque(studies)
+    if args.gpu is not None:
+        pending.rotate(-args.gpu)
+    deadline = monotonic() + args.hours * 3600
+    attempts = 0
+    while pending and (args.trials is None or attempts < args.trials):
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        study, settings = pending.popleft()
+        if isinstance(study.sampler, optuna.samplers.GridSampler) and study.sampler.is_exhausted(study):
+            continue
+        print(f"Worker GPU: {args.gpu}; study: {settings.study}", flush=True)
+        study.optimize(
+            lambda trial: objective(trial, settings, storage), n_trials=1,
+            timeout=remaining, n_jobs=1, gc_after_trial=True,
+            catch=(torch.cuda.OutOfMemoryError, FloatingPointError), callbacks=[after_trial],
+        )
+        attempts += 1
+        pending.append((study, settings))
 
 
 def launch_workers(args: argparse.Namespace) -> None:
@@ -606,6 +659,42 @@ def print_result(study) -> int:
     return 0
 
 
+def prepare_studies(
+    args: argparse.Namespace, storage: StorageManager,
+) -> list[tuple[optuna.Study, argparse.Namespace]]:
+    """Validate the enabled searches and open their studies against one prepared dataset."""
+    configs = [(settings, validate_search(settings)) for settings in study_arguments(args)]
+    data = build_data_module(configs[0][1])
+    data.prepare_data()
+    client = MlflowClient(tracking_uri=args.tracking_uri)
+    if args.experiment:
+        experiment_id = get_active_mlflow_experiment_id(client, args.experiment)
+    experiments = {}
+    studies = []
+    for settings, config in configs:
+        comparison_hash = storage.comparison_hash_for_dataset(config, data.data_dir)
+        if comparison_hash is None:
+            raise ValueError(f"Expected a completed dataset summary with sample checksums in {data.data_dir}.")
+        if args.experiment:
+            settings.experiment_id, settings.experiment = experiment_id, args.experiment
+        else:
+            if comparison_hash not in experiments:
+                args.output.mkdir(parents=True, exist_ok=True)
+                with (args.output / ".mlflow-experiments.lock").open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    experiments[comparison_hash] = get_optuna_mlflow_experiment(client, comparison_hash)
+            settings.experiment_id, settings.experiment = experiments[comparison_hash]
+        study = create_study(settings, comparison_hash)
+        study_dir = storage.get_optuna_study_directory(comparison_hash, study.study_name)
+        print(
+            f"Study: {settings.study} ({study.study_name})\nComparison group: {comparison_hash}\n"
+            f"MLflow experiment: {settings.experiment}\nStorage: {settings.storage}\n"
+            f"Output directory: {study_dir}", flush=True,
+        )
+        studies.append((study, settings))
+    return studies
+
+
 def main() -> int:
     """Launch the GPU pool, or run a single worker selected with --gpu."""
     args = parse_args()
@@ -613,36 +702,23 @@ def main() -> int:
         raise ValueError("KEEP_BEST_N must be nonnegative.")
     if args.gpu is not None:
         torch.cuda.set_device(args.gpu)
-    config = validate_search(args)
     storage = StorageManager(args.output.parent, optuna_root=args.output)
-    comparison_hash = get_dataset_comparison_hash(config, storage)
     args.tracking_uri = ensure_mlflow_tracking_uri()
-    client = MlflowClient(tracking_uri=args.tracking_uri)
-    if args.experiment:
-        args.experiment_id = get_active_mlflow_experiment_id(client, args.experiment)
-    else:
-        args.output.mkdir(parents=True, exist_ok=True)
-        # Keep lookup, creation, and rename together for launchers sharing this output root.
-        with (args.output / ".mlflow-experiments.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            args.experiment_id, args.experiment = get_optuna_mlflow_experiment(client, comparison_hash)
-    study = create_study(args, comparison_hash)
+    studies = prepare_studies(args, storage)
     if _OPTUNA_WORKER_ENV not in os.environ:
         optuna_dashboard_service(args.storage).start()
-    study_dir = storage.get_optuna_study_directory(comparison_hash, study.study_name)
-    print(
-        f"Study: {args.study} ({study.study_name})\nComparison group: {comparison_hash}\n"
-        f"MLflow experiment: {args.experiment}\nStorage: {args.storage}\n"
-        f"Output directory: {study_dir}", flush=True,
-    )
     print("The budget stops new trials; active trials can finish afterward.", flush=True)
-    if args.gpu is None and config.trainer.accelerator != "cpu":
+    if args.gpu is None and CONFIG["trainer"]["accelerator"] != "cpu":
         launch_workers(args)
     else:
-        optimize_worker(study, args, storage)
+        optimize_worker(studies, args, storage)
         if args.gpu is not None:
             return 0
-    return print_result(study)
+    results = []
+    for study, settings in studies:
+        print(f"\n{settings.study}")
+        results.append(print_result(study))
+    return int(any(results))
 
 
 if __name__ == "__main__":

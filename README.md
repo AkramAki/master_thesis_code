@@ -10,11 +10,11 @@ initial exploration.
 | `models/unet.py` | Time-conditioned U-Net architectures |
 | `diffusion/ddpm.py` | Forward diffusion and reverse sampling |
 | `training/` | Training steps, losses, callbacks, and tracking |
-| `experiment.py` | Config loading, component construction, and checkpoint loading |
-| `review.py` | Saved-run discovery, inference, and comparison plots |
+| `load_config.py` | Experiment config loading and validation |
+| `training/storage.py` | Run discovery and checkpoint loading |
 
 These modules live under `src/radio_diffusion/`.
-[Notebooks](notebooks/) provide interactive exploration and saved-run review.
+[Notebooks](notebooks/) provide interactive exploration. [Compare models](notebooks/compare_models.ipynb) loads saved checkpoints and generates paired samples.
 
 ## Setup
 

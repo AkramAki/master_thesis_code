@@ -522,13 +522,14 @@ def plot_grid(
     sharex: bool | Literal["none", "all", "row", "col"] = False,
     sharey: bool | Literal["none", "all", "row", "col"] = False, show_axes: bool = False,
     colorbar: Literal["shared", "each"] | None = "shared", colorbar_label: str = "",
-    shared_scale: bool | None = None, **imshow_options,
+    shared_scale: bool | None = None, figure: Figure | None = None, **imshow_options,
 ) -> tuple[Figure, np.ndarray]:
     """Draw a row-major image grid and return its figure and axes array.
 
     A shared colorbar requires shared normalization. With individual colorbars
     or no colorbar, shared_scale can also request a common normalization.
     Axis sharing accepts the same options as Matplotlib subplots.
+    Pass an empty figure to draw the grid on an existing canvas.
     """
     images = list(images)
     if not images or nrow < 1:
@@ -555,7 +556,11 @@ def plot_grid(
     if figsize is None:
         label_width = 2.5 if row_labels is not None else 0
         figsize = (2.5 * columns + 1 + label_width, 2.5 * rows + 0.5)
-    figure = Figure(figsize=figsize, layout="constrained")
+    if figure is None:
+        figure = Figure(figsize=figsize, layout="constrained")
+    else:
+        figure.set_size_inches(figsize)
+        figure.set_layout_engine("constrained")
     axes = figure.subplots(rows, columns, squeeze=False, sharex=sharex, sharey=sharey)
     panels = list(axes.flat[:len(images)])
     for ax in axes.flat[len(images):]:

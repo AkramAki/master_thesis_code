@@ -15,6 +15,7 @@ from matplotlib.lines import Line2D
 
 from radio_diffusion.data.mojave_metadata import image_jet_orientation_deg
 from radio_diffusion.data.preprocess_mojave import PREPROCESSING_SETTINGS
+from radio_diffusion.diffusion.edm import EDMDiffusion
 from radio_diffusion.load_config import SamplesSettings
 from radio_diffusion.utils import plotting
 
@@ -205,12 +206,18 @@ class SampleGridCallback(Callback):
             ) from error
         filename = f"epoch={epoch_number:04d}-step={trainer.global_step:08d}"
         torch.save(samples, self.output_dir / f"{filename}.pt")
+        diffusion = pl_module.diffusion
+        sampling_sigmas = (
+            diffusion.sampling_sigmas(pl_module.device, dtype=pl_module.dtype).tolist()
+            if isinstance(diffusion, EDMDiffusion) else None
+        )
         grid_paths = self._save_sample_grids(
             samples, snapshots, records, filename, epoch_number,
-            stage_steps, pl_module.diffusion.num_steps, use_masks,
+            stage_steps, diffusion.num_steps, use_masks, sampling_sigmas=sampling_sigmas,
         )
         manifest_path = self._write_sample_manifest(
             trainer, pl_module, filename, records, stage_steps, use_masks, normalization, grid_paths,
+            sampling_sigmas=sampling_sigmas,
         )
         print(
             f"Saved {self.shape[0]} samples for epoch {epoch_number}: {self.output_dir}\n"
@@ -256,6 +263,7 @@ class SampleGridCallback(Callback):
 
     def _write_sample_manifest(
         self, trainer, pl_module, filename, records, stage_steps, use_masks, normalization, grid_paths,
+        *, sampling_sigmas: list[float] | None = None,
     ) -> Path:
         """Record the actual inverse mapping alongside physical final samples."""
         manifest_path = self.output_dir / f"{filename}.json"
@@ -277,12 +285,15 @@ class SampleGridCallback(Callback):
             "figures": [path.relative_to(self.output_dir).as_posix() for path in grid_paths],
             "samples": records,
         }
+        if sampling_sigmas is not None:
+            manifest.update(sampler="heun", sampling_sigmas=sampling_sigmas)
         manifest_path.write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n")
         return manifest_path
 
     def _save_sample_grids(
         self, samples, snapshots, records, filename, epoch_number,
         stage_steps, total_steps, use_masks,
+        *, sampling_sigmas: list[float] | None = None,
     ) -> list[Path]:
         """Render the selected views of one generated batch."""
         settings = self.settings
@@ -312,7 +323,7 @@ class SampleGridCallback(Callback):
                     figure,
                     [
                         plotting.OverlayGlyph.from_shape("arrow", color="#42536a"),
-                        plotting.OverlayGlyph.from_shape("arc", color="#42536a", fade=True),
+                        plotting.OverlayGlyph.from_shape("arc", color="#42536a"),
                         Line2D([], [], color=_CONDITIONING_COLOR, linestyle="dashed", linewidth=2),
                         Line2D([], [], color=_ESTIMATE_COLOR, linewidth=2),
                     ],
@@ -326,6 +337,7 @@ class SampleGridCallback(Callback):
             grid_paths.extend(self._save_denoising_grids(
                 snapshots, filename, records, epoch_number,
                 conditioning_title, stage_steps, total_steps,
+                sampling_sigmas=sampling_sigmas,
             ))
         return grid_paths
 
@@ -370,12 +382,12 @@ class SampleGridCallback(Callback):
         if condition_pa is not None and extent is not None and overlays is not None:
             arc = overlays.arc(
                 (0, 0), extent, angle_deg=90 - condition_pa, delta_angle_deg=20,
-                color=_CONDITIONING_COLOR, fade=True,
+                color=_CONDITIONING_COLOR, linestyle="dashed",
             )
             overlays.append(arc)
             extent_glyph = arc.glyph
         else:
-            extent_glyph = plotting.OverlayGlyph.from_shape("arc", color=_CONDITIONING_COLOR, fade=True)
+            extent_glyph = plotting.OverlayGlyph.from_shape("arc", color=_CONDITIONING_COLOR, linestyle="dashed")
         handles.append(extent_glyph)
         labels.append(f"{extent:.2f} mas" if extent is not None else "—")
         if overlays is not None:
@@ -393,6 +405,7 @@ class SampleGridCallback(Callback):
     def _save_denoising_grids(
         self, snapshots, filename, records, epoch_number,
         conditioning_title, stage_steps, total_steps,
+        *, sampling_sigmas: list[float] | None = None,
     ) -> list[Path]:
         """Save four-sample groups without inverse-transforming noisy states."""
         progress_dir = self.output_dir / "denoising" / filename
@@ -403,6 +416,11 @@ class SampleGridCallback(Callback):
             ) + f"\n{step}/{total_steps} reverse steps"
             for step in stage_steps
         ]
+        if sampling_sigmas is not None:
+            column_labels = [
+                f"{label}\nσ = {sampling_sigmas[step]:.3g}"
+                for step, label in zip(stage_steps, column_labels)
+            ]
         grid_paths = []
         for start in range(0, self.shape[0], 4):
             stop = min(start + 4, self.shape[0])

@@ -73,6 +73,7 @@ PREPROCESSING_SETTINGS = PreprocessingSettings(
         inner_mas=0.2,
         outer_mas=3.0,
         sigma_cut=3.0,
+        method="image"
     ),
     ridgeline=RidgelineSettings(
         radial_step_mas=0.05,

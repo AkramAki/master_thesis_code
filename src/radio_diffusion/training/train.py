@@ -22,14 +22,15 @@ import torch
 
 from radio_diffusion.data.mojave import MojaveDataModule
 from radio_diffusion.diffusion.ddpm import GaussianDiffusion
-from radio_diffusion.load_config import ExperimentConfig
+from radio_diffusion.diffusion.edm import EDMDiffusion
+from radio_diffusion.load_config import EDMSettings, ExperimentConfig
 from radio_diffusion.models.conditioned_dit import ConditionedDiT
 from radio_diffusion.models.conditioned_unet import ConditionedUNet
 from radio_diffusion.models.dit import DiT
 from radio_diffusion.models.unet import UNet
 from radio_diffusion.training.callbacks import SampleGridCallback
 from radio_diffusion.training.losses import WeightedLoss
-from radio_diffusion.training.module import DDPMModule
+from radio_diffusion.training.module import DiffusionModule
 from radio_diffusion.training.storage import RunSummary
 from radio_diffusion.training.tracking import MLflowTrackingCallback
 
@@ -48,13 +49,13 @@ class ValidationCheckpoint(ModelCheckpoint):
     best_epoch: int | None = None
     was_cancelled = False
 
-    def on_validation_end(self, trainer: Trainer, pl_module: DDPMModule) -> None:
+    def on_validation_end(self, trainer: Trainer, pl_module: DiffusionModule) -> None:
         previous_best = self.best_model_score
         super().on_validation_end(trainer, pl_module)
         if self.best_model_path and self.best_model_score is not previous_best:
             self.best_epoch = trainer.current_epoch + 1
 
-    def on_exception(self, trainer: Trainer, pl_module: DDPMModule, exception: BaseException) -> None:
+    def on_exception(self, trainer: Trainer, pl_module: DiffusionModule, exception: BaseException) -> None:
         self.was_cancelled = isinstance(exception, (KeyboardInterrupt, SIGTERMException))
         super().on_exception(trainer, pl_module, exception)
 
@@ -89,10 +90,14 @@ def build_model(config: ExperimentConfig) -> torch.nn.Module:
     raise ValueError(f"Unsupported model type: {model_type}")
 
 
-def build_diffusion(config: ExperimentConfig) -> GaussianDiffusion:
-    """Build diffusion with the configured schedule and prediction target."""
+def build_diffusion(config: ExperimentConfig) -> GaussianDiffusion | EDMDiffusion:
+    """Build the selected diffusion process."""
+    settings = asdict(config.diffusion)
+    settings.pop("type")
+    if isinstance(config.diffusion, EDMSettings):
+        return EDMDiffusion(**settings)
     return GaussianDiffusion(
-        **asdict(config.diffusion),
+        **settings,
         prediction_target=config.model.prediction_target,
     )
 
@@ -102,13 +107,13 @@ def build_loss(config: ExperimentConfig) -> WeightedLoss:
     return WeightedLoss(config.loss.loss, config.loss.weights)
 
 
-def build_training_module(config: ExperimentConfig) -> DDPMModule:
+def build_training_module(config: ExperimentConfig) -> DiffusionModule:
     """Build the Lightning module with its model, diffusion, loss, and optimizer."""
     optimizer = asdict(config.optimizer)
     optimizer_name = optimizer.pop("type")
     learning_rate = optimizer.pop("learning_rate")
     optimizer["betas"] = tuple(optimizer["betas"])
-    return DDPMModule(
+    return DiffusionModule(
         model=build_model(config),
         diffusion=build_diffusion(config),
         loss_function=build_loss(config),
@@ -271,7 +276,7 @@ def _format_batch_summary(config: ExperimentConfig) -> str:
 
 def _prepare_training_outputs(
     config: ExperimentConfig,
-    module: DDPMModule,
+    module: DiffusionModule,
     run_dir: Path,
     trainer: Trainer,
 ) -> None:

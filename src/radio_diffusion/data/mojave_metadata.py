@@ -7,6 +7,7 @@ The structural ``image_size`` field records the saved crop dimensions.
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 import torch
@@ -20,11 +21,12 @@ from scipy.ndimage import map_coordinates
 
 @dataclass(frozen=True)
 class JetOrientationSettings:
-    """Full-image CLEAN-component selection for the inner-jet direction."""
+    """Select the inner-jet direction from image brightness or CLEAN components."""
 
     inner_mas: float
     outer_mas: float
     sigma_cut: float
+    method: Literal["image", "clean"]
 
 
 @dataclass(frozen=True)
@@ -200,7 +202,13 @@ def jet_orientation_deg(
     noise_jy_per_beam: float,
     settings: JetOrientationSettings,
 ) -> float:
-    """Return inner-jet PA in [0, 360), north through east; NaN if undefined."""
+    """Measure inner-jet PA north through east from CLEAN components.
+
+    The full-image FITS header locates the components relative to the image
+    centre. Take a flux-weighted circular mean of the directions of components
+    within the configured annulus and above the RMS cutoff. Return NaN if the
+    PA is undefined.
+    """
     _brightness_image(image_hdu)
     _validate_orientation_settings(noise_jy_per_beam, settings)
     components = _clean_component_offsets(clean_components_hdu)
@@ -442,18 +450,24 @@ def full_image_metadata(
     orientation_settings: JetOrientationSettings, ridgeline_settings: RidgelineSettings,
 ) -> dict:
     """Calculate full-image metrics with the explicit preprocessing settings."""
-    noise = get_noise_jy_per_beam(image_hdul[0], noise_method)
-    jet_pa = jet_orientation_deg(
-        image_hdul[0], image_hdul["AIPS CC"], noise, orientation_settings,
-    )
+    image_hdu = image_hdul[0]
+    noise = get_noise_jy_per_beam(image_hdu, noise_method)
+    if orientation_settings.method == "image":
+        image = np.squeeze(_brightness_image(image_hdu))
+        geometry = crop_spatial_geometry(image_hdu.header, left=0, top=0)
+        jet_pa = image_jet_orientation_deg(image, geometry, noise, orientation_settings)
+    elif orientation_settings.method == "clean":
+        jet_pa = jet_orientation_deg(image_hdu, image_hdul["AIPS CC"], noise, orientation_settings)
+    else:
+        raise ValueError("Jet orientation method must be 'image' or 'clean'.")
     ridge, stopping_reason = trace_jet_ridgeline(
-        image_hdul[0], noise, initial_pa_deg=jet_pa, settings=ridgeline_settings,
+        image_hdu, noise, initial_pa_deg=jet_pa, settings=ridgeline_settings,
     )
     return {
         "source_name": source_name,
         "noise_rms_jy_per_beam": noise,
         "noise_method": noise_method,
-        "peak_brightness_jy_per_beam": peak_brightness_jy_per_beam(image_hdul[0]),
+        "peak_brightness_jy_per_beam": peak_brightness_jy_per_beam(image_hdu),
         "jet_pa_deg": jet_pa,
         "jet_radial_extent_mas": ridge[-1]["radius_mas"] if ridge else float("nan"),
         "ridgeline_stop_reason": stopping_reason,

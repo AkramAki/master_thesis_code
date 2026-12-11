@@ -76,11 +76,12 @@ def _validate_data_dimensions(variant, expected_image_shape, image_size):
 
 
 class MojaveDataset(Dataset):
-    """Return images alone, or image/metadata/metadata_mask dictionaries.
+    """Return the image, spatial geometry, and selected conditioning fields.
 
     Numeric and boolean metadata is returned as tensors; categories remain
     strings. True mask entries indicate present, finite values. Missing numbers
     and image dimensions use zero, booleans use False, and strings use "".
+    The crop's calibration is returned as a top-level ``spatial_geometry`` field.
     """
 
     def __init__(
@@ -104,10 +105,13 @@ class MojaveDataset(Dataset):
         image = self._load_image(sample, path)
         metadata = self._load_metadata(sample, path)
         image = self.normalizer.normalize(image, metadata)
-        if not self.metadata_fields:
-            return image
         selected, mask = self._select_metadata(metadata, path)
-        return {"image": image, "metadata": selected, "metadata_mask": mask}
+        return {
+            "image": image,
+            "metadata": selected,
+            "metadata_mask": mask,
+            "spatial_geometry": self._load_spatial_geometry(metadata, path),
+        }
 
     def _load_image(self, sample, path):
         """Validate a saved crop before adding its channel dimension."""
@@ -142,6 +146,23 @@ class MojaveDataset(Dataset):
         if not isinstance(metadata, dict):
             raise ValueError(f"Expected a metadata dictionary: {path}")
         return {**metadata, **self.dataset_metadata}
+
+    @staticmethod
+    def _load_spatial_geometry(metadata: dict, path: Path) -> dict[str, torch.Tensor]:
+        """Load the reference pixel and matrix as tensors for batching."""
+        stored = metadata.get("spatial_geometry")
+        if not isinstance(stored, dict):
+            raise ValueError(f"Expected saved spatial_geometry for {path}")
+
+        geometry = {}
+        for field, shape in (("reference_pixel_xy", (2,)), ("pixel_to_east_north_mas", (2, 2))):
+            if field not in stored:
+                raise ValueError(f"Missing spatial_geometry field {field!r} for {path}")
+            value = torch.as_tensor(stored[field], dtype=torch.float64)
+            if tuple(value.shape) != shape or not torch.isfinite(value).all():
+                raise ValueError(f"Expected finite spatial_geometry field {field!r} of shape {shape} for {path}")
+            geometry[field] = value
+        return geometry
 
     def _select_metadata(self, metadata, path):
         """Keep physical metadata values and their original validity masks."""
@@ -182,9 +203,9 @@ class MojaveDataset(Dataset):
 class MojaveDataModule(LightningDataModule):
     """Mojave data module with optional metadata for conditioning.
 
-    Returns images with shape [B, C, H, W] when metadata_fields is empty.
-    Otherwise returns image, metadata and metadata_mask dictionaries. Missing
-    values use the placeholders documented in MojaveDataset. During setup,
+    Batches contain images shaped [B, C, H, W], spatial geometry, and selected
+    conditioning metadata and masks. Missing conditioning values use the
+    placeholders documented in MojaveDataset. During setup,
     metadata_missing_counts records substitutions across the entire dataset
     and rank zero emits one summary warning if any were needed. This requires
     reading every file when metadata is requested.
@@ -273,7 +294,7 @@ class MojaveDataModule(LightningDataModule):
 
         dataset = MojaveDataset(paths)
         for index in range(len(dataset)):
-            image = dataset[index]
+            image = dataset[index]["image"]
             total += image.sum().item()
             total_sq += image.square().sum().item()
             count += image.numel()
@@ -294,8 +315,7 @@ class MojaveDataModule(LightningDataModule):
             self.normalizer = ImageIntensityTransform(self.normalization)
         dataset = MojaveDataset(paths, self.expected_image_shape, self.metadata_fields)
         first_sample = dataset[0]
-        first_image = first_sample["image"] if self.metadata_fields else first_sample
-        self.image_shape = tuple(first_image.shape)
+        self.image_shape = tuple(first_sample["image"].shape)
         print(f"Dataset group: {self.experiment_name}")
         self._scan_metadata(dataset, paths, first_sample)
         self._build_split_datasets(paths, stage)
